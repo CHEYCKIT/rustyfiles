@@ -155,6 +155,7 @@
       "author": "CHEYCKIT",
       "experimental": true,
       "source": "https://github.com/CHEYCKIT/rustyisland",
+      "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
           "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.2.0/rustyisland-0.2.0-x64.zip",
