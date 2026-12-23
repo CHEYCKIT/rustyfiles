@@ -61,6 +61,8 @@ pub enum Place {
     RecycleBin,
     Downloads,
     TaskManager,
+    /// The Start button, first in the row when the setting puts it there. The dock draws its logo itself.
+    Start,
 }
 
 /// The Recycle Bin's picture for a state the caller knows (issue 887): the icon Windows keeps for "full" or "empty" under the bin's
@@ -89,6 +91,8 @@ impl Place {
                 Some(p) => IconSource::File(p),
                 None => IconSource::Shell("shell:Downloads".into()),
             },
+            // (never asked for: the dock draws the logo)
+            Place::Start => IconSource::Shell("shell:AppsFolder".into()),
             Place::TaskManager => IconSource::File(super::taskmgr::system_dir().join(super::taskmgr::PROGRAM)),
         }
     }
@@ -100,6 +104,8 @@ impl Place {
             Place::RecycleBin => "shell:RecycleBinFolder".into(),
             Place::Downloads => crate::known::KnownFolder::Downloads.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "shell:Downloads".into()),
             Place::TaskManager => "taskmgr".into(),
+            // (a click opens Start in the dock itself, never a program)
+            Place::Start => String::new(),
         }
     }
 }
@@ -506,7 +512,7 @@ impl HiddenPlaces {
             Place::RecycleBin => self.recycle_bin,
             Place::Downloads => self.downloads,
             // (Task Manager is gated only by its own switch, see `shape`.)
-            Place::TaskManager => false,
+            Place::TaskManager | Place::Start => false,
         }
     }
 }

@@ -966,7 +966,9 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     // release, issue 313)
     let at = geo::cursor();
     let on_start_corner = kind == Kind::Left && at.is_some_and(|(x, y)| rf_win::dock::corners::hit(host::active(cx).0, rf_win::dock::corners::Corner::Start, x, y));
-    let outside = !on_start_corner && at.is_some_and(|c| geo::outside_click(was_down, down, c, rect, keep));
+    // (and so is the Start button among the apps)
+    let on_start_icon = kind == Kind::Left && super::middle::pointer_on_start();
+    let outside = !on_start_corner && !on_start_icon && at.is_some_and(|c| geo::outside_click(was_down, down, c, rect, keep));
     {
         let p = cx.global_mut::<PanelHost>();
         p.been_front |= front;

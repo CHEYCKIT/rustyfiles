@@ -231,7 +231,9 @@ pub fn open(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
 
 fn basis_of(mon: MonId, cx: &App) -> Option<Basis> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::visible_glass_rect_on(mon, Kind::Left, cx)?;
+    // (with the Start button among the apps it is the first thing on the middle island: the menu lines up with that)
+    let kind = if super::plan::start_in_apps() { Kind::Middle } else { Kind::Left };
+    let glass = host::visible_glass_rect_on(mon, kind, cx)?;
     Some(Basis { scale, work, glass, edge: host::dock_edge(cx) })
 }
 

@@ -77,6 +77,17 @@ pub fn left_width_lines(temp: Option<&str>, condition: Option<&str>) -> f32 {
 /// The left island's width for a search shown as `search` (none: hidden): the padding, the logo, the search with its gap, the
 /// weather with its gap, the padding.
 pub fn left_width_with(search: Option<rf_win::dock::monitors::Search>, temp: Option<&str>, condition: Option<&str>) -> f32 {
+    let width = left_width_with_logo(search, temp, condition);
+    if logo_in_apps(search.is_some() || temp.is_some()) { width - left_logo_room(search, temp) } else { width }
+}
+
+/// What the logo and the gap after it take in the left island's row.
+fn left_logo_room(search: Option<rf_win::dock::monitors::Search>, temp: Option<&str>) -> f32 {
+    // (with no search the weather keeps no gap in front of it either)
+    LOGO + if search.is_none() && temp.is_some() { WEATHER_GAP } else if search.is_some() { LOGO_GAP } else { 0.0 }
+}
+
+fn left_width_with_logo(search: Option<rf_win::dock::monitors::Search>, temp: Option<&str>, condition: Option<&str>) -> f32 {
     use rf_win::dock::monitors::Search;
     let search_part = match search {
         Some(Search::Field) => LOGO_GAP + SEARCH_W,
@@ -125,7 +136,7 @@ pub const SEARCH_BUTTON: f32 = LOGO;
 pub fn left_width_secondary(search: rf_win::dock::monitors::Search) -> f32 {
     let shown = shown_search(search);
     match shown {
-        Some(s) if !secondary_logo(shown) => width_without_logo(s),
+        Some(s) if !secondary_logo(shown) || logo_in_apps(true) => width_without_logo(s),
         _ => left_width_with(shown, None, None),
     }
 }
@@ -152,6 +163,23 @@ pub fn start_main_only() -> bool {
 
 /// Whether a secondary monitor's left island shows the Start button: not with "Start only on the main screen", unless the island
 /// would hold nothing at all then (its search hidden too).
+/// "Start button among the apps" (`Settings::dock_start_in_apps`), as the dock process runs it.
+static START_IN_APPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_start_in_apps(on: bool) {
+    START_IN_APPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn start_in_apps() -> bool {
+    START_IN_APPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the left island gives its logo up to the middle one. Not when it would be left with nothing in it (`has_other`: a
+/// search or the weather).
+pub fn logo_in_apps(has_other: bool) -> bool {
+    start_in_apps() && has_other
+}
+
 pub fn secondary_logo(search: Option<rf_win::dock::monitors::Search>) -> bool {
     !start_main_only() || search.is_none()
 }

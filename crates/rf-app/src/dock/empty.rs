@@ -28,6 +28,9 @@ pub fn left_controls_secondary(search: rf_win::dock::monitors::Search) -> Vec<Bo
         Some(Search::Button) => (plan::SEARCH_BUTTON, plan::SEARCH_BUTTON),
         None => return vec![logo],
     };
+    if plan::logo_in_apps(true) {
+        return vec![[plan::SIDE_PAD, y(h), w, h]];
+    }
     vec![logo, [plan::SIDE_PAD + plan::LOGO + plan::LOGO_GAP, y(h), w, h]]
 }
 

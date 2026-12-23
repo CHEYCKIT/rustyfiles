@@ -62,23 +62,30 @@ pub fn kinds(items: &[DockItem]) -> Vec<Kind> {
         .collect()
 }
 
-/// How many pinned apps stand first, how many fixed items (the divider between pinned and running apps, Settings › Dock) stand after
+/// The fixed items in front of the apps: the Start button when it stands among them.
+fn lead(kinds: &[Kind]) -> usize {
+    kinds.iter().take_while(|k| **k == Kind::Fixed).count()
+}
+
+/// How many pinned apps stand first (after [`lead`]), how many fixed items (the divider between pinned and running apps, Settings › Dock) stand after
 /// them, and how many running ones follow. The divider is a slot of its own: counting the running apps from right behind the pinned
 /// ones found none while it was shown, and no running app could be picked up (issue 3277).
 fn counts(kinds: &[Kind]) -> (usize, usize, usize) {
-    let pinned = kinds.iter().take_while(|k| **k == Kind::Pinned).count();
-    let gap = if pinned > 0 { kinds[pinned..].iter().take_while(|k| **k == Kind::Fixed).count().min(1) } else { 0 };
-    let running = kinds[pinned + gap..].iter().take_while(|k| matches!(k, Kind::Running { .. })).count();
+    let lead = lead(kinds);
+    let pinned = kinds[lead..].iter().take_while(|k| **k == Kind::Pinned).count();
+    let gap = if pinned > 0 { kinds[lead + pinned..].iter().take_while(|k| **k == Kind::Fixed).count().min(1) } else { 0 };
+    let running = kinds[lead + pinned + gap..].iter().take_while(|k| matches!(k, Kind::Running { .. })).count();
     (pinned, gap, running)
 }
 
 /// The slots (first, last, both included) the item `ix` may be carried to; `None` for an item that cannot be picked up.
 pub fn range(kinds: &[Kind], ix: usize) -> Option<(usize, usize)> {
     let (np, gap, nr) = counts(kinds);
-    let first = np + gap;
+    let lead = lead(kinds);
+    let first = lead + np + gap;
     match kinds.get(ix)? {
-        Kind::Pinned if ix < np => Some((0, np - 1)),
-        Kind::Running { can_pin } if ix >= first && ix < first + nr => Some((if *can_pin { 0 } else { first }, first + nr - 1)),
+        Kind::Pinned if ix < lead + np => Some((lead, lead + np - 1)),
+        Kind::Running { can_pin } if ix >= first && ix < first + nr => Some((if *can_pin { lead } else { first }, first + nr - 1)),
         _ => None,
     }
 }
@@ -124,11 +131,12 @@ pub fn drop_result(kinds: &[Kind], from: usize, to: usize, outside: bool) -> Lan
         return Landing::Nothing;
     }
     let (np, gap, _) = counts(kinds);
+    let lead = lead(kinds);
     match kinds[from] {
         Kind::Pinned => Landing::MovePinned { from, to },
-        Kind::Running { .. } if to < np => Landing::Pin { from, at: to },
+        Kind::Running { .. } if to < lead + np => Landing::Pin { from, at: to },
         // (dropped on the divider's own slot: it stays a running app, the first of them)
-        Kind::Running { .. } => Landing::MoveRunning { from, to: to.max(np + gap) },
+        Kind::Running { .. } => Landing::MoveRunning { from, to: to.max(lead + np + gap) },
         Kind::Fixed => Landing::Nothing,
     }
 }
@@ -153,7 +161,9 @@ fn pin_places(items: &[DockItem], pins: &[PinnedApp]) -> Vec<usize> {
 /// A drop told in the island's places, told in the pin list's (see [`pin_places`]); the same drop when the island shows every pin.
 fn in_pin_list(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Landing {
     let places = pin_places(items, pins);
-    let place = |n: usize| places.get(n).copied().unwrap_or(pins.len());
+    // (the island's places are counted from its first item, the pin list from the first pin)
+    let lead = lead(&kinds(items));
+    let place = |n: usize| places.get(n.saturating_sub(lead)).copied().unwrap_or(pins.len());
     match landing {
         Landing::MovePinned { from, to } => Landing::MovePinned { from: place(from), to: place(to) },
         Landing::Pin { from, at } => Landing::Pin { from, at: place(at) },
@@ -165,16 +175,17 @@ fn in_pin_list(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Land
 /// [`pin_places`]) or the remembered order of the running apps (`seen`, the group keys). `items` are the island's items as they were
 /// drawn. False when nothing could be changed (a drop of nothing, an app that cannot be pinned): the model is then as it was.
 pub fn apply_landing(landing: Landing, items: &[DockItem], pins: &mut Vec<PinnedApp>, seen: &mut Vec<String>) -> bool {
-    let pinned = items.iter().take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
+    let lead = lead(&kinds(items));
+    let pinned = items.iter().skip(lead).take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
     // (the divider between the pinned and the running apps is a slot too: the running ones are counted after it)
-    let first_running = pinned + usize::from(pinned > 0 && matches!(items.get(pinned), Some(DockItem::Separator)));
+    let first_running = lead + pinned + usize::from(pinned > 0 && matches!(items.get(lead + pinned), Some(DockItem::Separator)));
     match in_pin_list(landing, items, pins) {
         Landing::MovePinned { from, to } if from < pins.len() && to < pins.len() => {
             move_item(pins, from, to);
             true
         }
         Landing::MoveRunning { from, to } if from >= first_running && to >= first_running => {
-            let mut keys: Vec<String> = items.iter().skip(pinned).filter_map(|i| if let DockItem::App(a) = i { (!a.pinned).then(|| a.key.clone()) } else { None }).collect();
+            let mut keys: Vec<String> = items.iter().skip(lead + pinned).filter_map(|i| if let DockItem::App(a) = i { (!a.pinned).then(|| a.key.clone()) } else { None }).collect();
             if from - first_running >= keys.len() || to - first_running >= keys.len() {
                 return false;
             }
@@ -485,6 +496,17 @@ mod tests {
     }
 
     const NOW: u64 = 1_000;
+
+    #[test]
+    fn the_start_button_in_front_leaves_the_apps_places_as_they_were() {
+        let k = [Kind::Fixed, Kind::Pinned, Kind::Pinned, Kind::Running { can_pin: true }, Kind::Fixed];
+        assert_eq!(range(&k, 0), None, "the Start button is not picked up");
+        assert_eq!(range(&k, 1), Some((1, 2)), "a pin never goes in front of it");
+        assert_eq!(range(&k, 3), Some((1, 3)));
+        assert_eq!(drop_result(&k, 2, 1, false), Landing::MovePinned { from: 2, to: 1 });
+        assert_eq!(drop_result(&k, 3, 1, false), Landing::Pin { from: 3, at: 1 });
+        assert_eq!(drop_result(&k, 3, 0, false), Landing::Nothing);
+    }
 
     #[test]
     fn a_press_is_a_click_until_it_moves_more_than_a_few_pixels_sideways() {

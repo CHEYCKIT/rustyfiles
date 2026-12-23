@@ -549,6 +549,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Nasıl çalışır?", "How it works"),
     ("Gizlenmeden önce bekleme", "Wait before hiding"),
     ("Başlat yalnızca ana ekranda", "Start on the main screen only"),
+    ("Başlat düğmesi uygulamaların yanında", "Start button with the apps"),
+    ("Başlat düğmesi sol adadan ayrılıp uygulamaların başında durur (Dock sağ kenardayken en üstte) ve onlarla birlikte büyür.", "The Start button leaves the left island and stands first among the apps (at the top with the Dock on the right edge), and grows with them."),
     ("Takvim adresleri (iCal)", "Calendar addresses (iCal)"),
     ("Kayarak gizlen", "Slide away"),
     ("\"Klasörde göster\" istekleri tek bölmede açılsın", "Open \"Show in folder\" requests in a single pane"),

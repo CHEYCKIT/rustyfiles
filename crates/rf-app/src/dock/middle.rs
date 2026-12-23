@@ -43,6 +43,7 @@ use rf_win::tasklist::Task;
 use super::backdrop::IslandGlass;
 use super::host::{self, Kind, MonId};
 use super::reorder::{self, Landing};
+use super::start_button::{self, StartButton};
 use super::{app_menu, feedback, hover_preview};
 use super::icon_levels::{self, LevelStore};
 use super::icons::{self, IconCache};
@@ -127,7 +128,35 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// How much of its slot the Windows logo takes.
+const START_FILL: f32 = 0.78;
+
+/// Whether the pointer is on the Start button among the apps: a press there is the open Start panel's own button, not a click
+/// outside it (`panel.rs`).
+static POINTER_ON_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pointer_on_start() -> bool {
+    POINTER_ON_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Puts the Start button first, on the docks that have one.
+fn with_start(mut items: Vec<DockItem>, wanted: bool) -> Vec<DockItem> {
+    if wanted {
+        items.insert(0, DockItem::Place(Place::Start));
+    }
+    items
+}
+
+/// The setting, and "Start only on the main screen" (issue 907), which the vertical dock does not follow.
+fn start_wanted(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some_and(|s| s.dock_start_in_apps && (mon.is_home() || !s.dock_start_main_only || host::vertical(cx)))
+}
+
 pub struct MiddleIsland {
+    /// The user's own Start button picture (`dock_start_icon`) and the path it was read from, for the button among the apps.
+    start_icon: Option<start_button::CustomIcon>,
+    start_icon_path: String,
+    start_icon_timer: bool,
     glass: Rc<RefCell<IslandGlass>>,
     /// The monitor whose dock this island is on: its scale and size, its apps (`rf_win::dock::monitors`) and its thin state are its own.
     mon: MonId,
@@ -280,6 +309,9 @@ impl MiddleIsland {
         };
         let left_own = if mon.is_home() { Vec::new() } else { host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).left_own.clone()).unwrap_or_default() };
         let mut me = MiddleIsland {
+            start_icon: None,
+            start_icon_path: String::new(),
+            start_icon_timer: false,
             glass,
             mon,
             pins,
@@ -341,6 +373,7 @@ impl MiddleIsland {
         // the island's shape follows Settings › Dock (places, ignored apps, the line) at once, not at the next change of the windows
         cx.observe_global::<Settings>(|me: &mut Self, cx| {
             let shape = cx.try_global::<Settings>().map(|s| (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps));
+            let shape = (shape, start_wanted(me.mon, cx), cx.try_global::<Settings>().map(|s| s.dock_start_icon.clone()));
             if shape != me.last_shape {
                 me.last_shape = shape;
                 let (groups, foreground) = (me.last_groups.clone(), me.last_foreground);
@@ -363,7 +396,7 @@ impl MiddleIsland {
             let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
             initial = model::shape(initial, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
-        me.items = initial;
+        me.items = with_start(initial, start_wanted(mon, cx));
         me.feel_keys = feel_keys(&me.items);
         me.slots = model::slots(&me.items);
         me.icon_srcs = icon_sources(&me.items);
@@ -438,6 +471,59 @@ impl MiddleIsland {
             }
         })
         .detach();
+    }
+
+    /// Reads the user's own Start picture when its path changed. Off the interface thread.
+    fn sync_start_icon(&mut self, cx: &mut Context<Self>) {
+        let path = cx.try_global::<Settings>().map(|s| s.dock_start_icon.trim().to_string()).unwrap_or_default();
+        if path == self.start_icon_path {
+            return;
+        }
+        self.start_icon_path = path.clone();
+        self.start_icon = None;
+        if path.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let asked = path.clone();
+            // (the largest the icon is ever drawn at: the peak of the magnification on a 200 % screen)
+            let media = cx.background_executor().spawn(async move { start_button::load_custom_icon_media(&asked, 192) }).await;
+            let _ = this.update(cx, |me, cx| {
+                if me.start_icon_path == path {
+                    me.start_icon = media;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The Start logo (or the user's picture) filling an icon `side` dock units wide, at the dock's size `k`. It is drawn at rest:
+    /// the magnification and the press move it as they move any icon.
+    fn start_logo(&mut self, side: f32, k: f32, scale_factor: f32, light: f32, cx: &mut Context<Self>) -> AnyElement {
+        let frames = StartButton::new().frames(0);
+        let logo = if let Some(media) = self.start_icon.as_ref() {
+            let (img, next_ms) = if crate::settings::animations() { media.frame_at(self.now_ms()) } else { (&media.frames[0].image, None) };
+            let picture = start_button::custom_logo(img.clone(), frames, k * side / plan::LOGO, scale_factor).into_any_element();
+            if let Some(wait_ms) = next_ms
+                && !self.start_icon_timer
+            {
+                self.start_icon_timer = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(wait_ms.clamp(16, 2000))).await;
+                    let _ = this.update(cx, |me, cx| {
+                        me.start_icon_timer = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            picture
+        } else {
+            // (the squares take a little less than the slot, as the pictures of the apps beside them do)
+            start_button::logo(frames, k * side * START_FILL / start_button::LOGO_SIDE, scale_factor, light, crate::seasonal::on_dock(cx)).into_any_element()
+        };
+        div().size_full().flex().items_center().justify_center().child(logo).into_any_element()
     }
 
     fn apply(&mut self, groups: Vec<(String, Vec<Task>)>, foreground: isize, cx: &mut Context<Self>) {
@@ -1033,6 +1119,9 @@ impl MiddleIsland {
         if cx.global::<Settings>().dock_hover().highlights() {
             cx.notify();
         }
+        if matches!(self.items.get(ix), Some(DockItem::Place(Place::Start))) {
+            POINTER_ON_START.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
         if on {
             self.hover_ix = Some(ix);
             let info = match (self.items.get(ix), self.icon_anchor_x(ix, cx)) {
@@ -1060,6 +1149,11 @@ impl MiddleIsland {
         if self.right.icon_up() || self.drag.is_some() {
             return;
         }
+        // the Start button's own menu of system tools, as on the left island (issue 156)
+        if matches!(self.items.get(ix), Some(DockItem::Place(Place::Start))) {
+            super::sys_menu::open(self.mon, self.glass.clone(), cx);
+            return;
+        }
         if !cx.global::<Settings>().dock_app_menu {
             return;
         }
@@ -1073,6 +1167,8 @@ impl MiddleIsland {
                 Place::RecycleBin => super::island_menu::Spot::RecycleBin,
                 Place::Downloads => super::island_menu::Spot::Downloads,
                 Place::TaskManager => super::island_menu::Spot::TaskManager,
+                // (answered above)
+                Place::Start => return,
             };
             super::island_menu::open(
                 super::island_menu::MenuRequest {
@@ -1258,6 +1354,7 @@ impl MiddleIsland {
         hover_preview::clicked(cx);
         match self.items.get(ix).cloned() {
             Some(DockItem::App(app)) => self.click_app(ix, app, cx),
+            Some(DockItem::Place(Place::Start)) => super::left::press_start(self.mon, cx),
             Some(DockItem::Place(p)) => super::actions::open_place(p),
             _ => {}
         }
@@ -1536,6 +1633,8 @@ fn icon_count(slots: &[Slot]) -> usize {
 fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
+        // (the logo is drawn, not loaded)
+        DockItem::Place(Place::Start) => None,
         DockItem::Place(p) => Some(vec![p.icon_source()]),
         DockItem::Separator => None,
     }
@@ -1584,6 +1683,7 @@ fn item_name(item: &DockItem) -> String {
         DockItem::Place(Place::RecycleBin) => t!("Geri dönüşüm kutusu").to_string(),
         DockItem::Place(Place::Downloads) => t!("İndirilenler").to_string(),
         DockItem::Place(Place::TaskManager) => t!("Görev Yöneticisi").to_string(),
+        DockItem::Place(Place::Start) => t!("Başlat").to_string(),
         DockItem::Separator => String::new(),
     }
 }
@@ -1863,6 +1963,19 @@ impl Render for MiddleIsland {
         let mut held_cell: Option<AnyElement> = None;
         let drop_fill = pal.hover_fill().hsla();
         let shadow_o = super::icon_shadow::opacity(pal, cx);
+        // the Start button's picture, made before the items are walked (it may start reading a file or a timer)
+        let start_ix = self.items.iter().position(|i| matches!(i, DockItem::Place(Place::Start)));
+        let mut start_picture = start_ix.map(|ix| {
+            self.sync_start_icon(cx);
+            let Draw { x, w, grow, .. } = draws[ix];
+            let w = plan::whole_pixels(x, w, scale).1;
+            let side = if titles {
+                if w >= plan::TASK_TITLE_MIN_W { plan::TASK_ICON } else { plan::TASK_PIN_ICON }
+            } else {
+                w * (1.0 + grow)
+            };
+            self.start_logo(side, k, window.scale_factor(), pal.mix, cx)
+        });
         for (ix, item) in self.items.iter().enumerate() {
             let Draw { x, w, held, dx, grow, up, opacity, mark, failed } = draws[ix];
             // (an app's or a place's picture on whole device pixels: `plan::whole_pixels`)
@@ -1892,6 +2005,7 @@ impl Render for MiddleIsland {
                     let drawn_px = icon_side * scale;
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     let picture: AnyElement = match shown {
+                        _ if start_ix == Some(ix) && start_picture.is_some() => start_picture.take().unwrap_or_else(|| div().into_any_element()),
                         Some(img) => gpui::img(img).size_full().into_any_element(),
                         None => div()
                             .size_full()
@@ -2045,6 +2159,7 @@ impl Render for MiddleIsland {
                     // (the icon's own shadow layer, under it: only on the dock's own sets, and only while the glass is light)
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
+                        _ if start_ix == Some(ix) && start_picture.is_some() => start_picture.take().unwrap_or_else(|| div().into_any_element()),
                         Some(img) => match under {
                             Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui::img(img).size_full()).into_any_element(),
                             None => gpui::img(img).size_full().into_any_element(),

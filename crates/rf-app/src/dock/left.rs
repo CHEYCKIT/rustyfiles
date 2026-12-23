@@ -413,9 +413,11 @@ impl LeftIsland {
     fn wanted_length(&self, cx: &App) -> f32 {
         if !super::host::vertical(cx) { return self.width(); }
         let search = plan::shown_search(self.search).is_some();
-        2.0 * plan::SIDE_PAD + plan::LOGO
-            + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
-            + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
+        let logo = !plan::logo_in_apps(search || self.weather.is_some());
+        2.0 * plan::SIDE_PAD
+            + if logo { plan::LOGO } else { 0.0 }
+            + if search { plan::SEARCH_BUTTON + if logo { plan::LOGO_GAP } else { 0.0 } } else { 0.0 }
+            + if self.weather.is_some() { 36.0 + if logo || search { plan::WEATHER_GAP } else { 0.0 } } else { 0.0 }
             + pins_extra(self.pins_n)
     }
 
@@ -722,12 +724,14 @@ impl Render for LeftIsland {
         // hide it (`plan::shown_search`)
         let shown = plan::shown_search(self.search);
         // (issue 907: "Start only on the main screen" leaves the button off the other screens' docks, the vertical dock aside)
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        // (with the Start button among the apps, this island gives its own up)
+        let moved = plan::logo_in_apps(shown.is_some() || self.weather.is_some());
+        let show_logo = !moved && (vertical || self.mon.is_home() || plan::secondary_logo(shown));
         let button = vertical || shown == Some(Search::Button);
         let search = shown.is_some().then(|| h_flex()
             .id("dock-search")
             .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
-            .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
+            .when(vertical && show_logo, |d| d.mt(px(plan::LOGO_GAP * k)))
             .w(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_W } * k))
             .h(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
@@ -798,8 +802,10 @@ impl Render for LeftIsland {
                 None => text_14(div(), k).child(o.text()).into_any_element(),
             };
             h_flex()
-                .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
-                .when(vertical, |d| d.flex_col().mt(px(plan::WEATHER_GAP * k)).gap(px(2. * k)))
+                .when(!vertical, |d| d.gap(px(plan::WEATHER_TEXT_GAP * k)))
+                .when(vertical, |d| d.flex_col().gap(px(2. * k)))
+                .when(!vertical && (show_logo || shown.is_some()), |d| d.ml(px(plan::WEATHER_GAP * k)))
+                .when(vertical && (show_logo || shown.is_some()), |d| d.mt(px(plan::WEATHER_GAP * k)))
                 .items_center()
                 .opacity(weather_alpha)
                 // (the panel's widened field lies under this part of the island's window: a press here is a press on that field)

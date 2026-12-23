@@ -122,7 +122,8 @@ pub struct Cfg {
 /// asked here.
 pub fn config(id: PanelId, kind: Kind, cx: &App) -> Option<Cfg> {
     let s = cx.try_global::<Settings>()?;
-    stays_for(id, kind, s.dock_start_grow, s.dock_own_start).map(|stays| Cfg { kind, stays })
+    // (with the Start button among the apps the panel opens in the middle as a pop-up: the left island has no logo to grow from)
+    stays_for(id, kind, s.dock_start_grow, s.dock_own_start && !s.dock_start_in_apps).map(|stays| Cfg { kind, stays })
 }
 
 /// [`config`]'s rule, with the two settings as values (`grow`: "panels grow out of their islands"; `own_start`: our own Start).

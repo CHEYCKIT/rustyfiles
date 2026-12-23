@@ -2161,6 +2161,9 @@ pub struct Settings {
     pub dock_hide_downloads: bool,
     /// Task Manager shown in the middle island beside the places (off).
     pub dock_show_task_manager: bool,
+    /// The Start button stands among the middle island's apps, first in the row (at the top beside the screen's right edge), and
+    /// grows with them; the left island gives its own up. Off by default.
+    pub dock_start_in_apps: bool,
     /// A line between the pinned apps and the running ones that are not pinned (off; the same request).
     pub dock_running_divider: bool,
     /// The apps used last, when they are neither pinned nor running, stand after the running apps behind a line of their own, as the
@@ -2830,6 +2833,7 @@ impl Default for Settings {
             dock_hide_recycle_bin: false,
             dock_hide_downloads: false,
             dock_show_task_manager: false,
+            dock_start_in_apps: false,
             dock_running_divider: false,
             dock_recent_apps: false,
             dock_switcher_hover_selects: false,
