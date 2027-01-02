@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -165,6 +165,9 @@ struct Plan {
     keep_links: bool,
     /// Only for a copy from the command line that asks about junctions.
     junctions: Option<CopyLinks>,
+    /// The transfer's cancel button: a folder with very many files is not listed to its end for nothing (issue 9435). The walk then ends
+    /// as it does on a link, and [`execute`] throws the plan away.
+    cancel: Arc<AtomicBool>,
 }
 
 /// Windows can retry a failed copy long after the user chose Replace. Keep that answer for the two files it was about.
@@ -272,6 +275,10 @@ pub(crate) fn is_reparse(m: &std::fs::Metadata) -> bool {
 /// without a word): the shell copes with those.
 struct HasLink;
 
+fn go_on(cancel: &AtomicBool) -> Result<(), HasLink> {
+    if cancel.load(Ordering::Relaxed) { Err(HasLink) } else { Ok(()) }
+}
+
 /// How the copy command treats directory junctions when the caller chooses to handle them without the shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Junctions {
@@ -329,6 +336,7 @@ impl Plan {
             next_number: std::mem::take(&mut self.next_number),
             keep_links: self.keep_links,
             junctions: self.junctions.take(),
+            cancel: self.cancel.clone(),
             ..Default::default()
         };
         let result = sub.visit(src, &dst, &meta, rename);
@@ -427,6 +435,7 @@ impl Plan {
                     (real(a) && real(b)).then_some(a == b)
                 };
                 for (name, m) in items {
+                    go_on(&self.cancel)?;
                     let m = m.map_err(|_| HasLink)?;
                     if is_reparse(&m) {
                         self.link(src.join(&name), dst.join(&name))?;
@@ -450,7 +459,7 @@ impl Plan {
                 };
                 if meta.is_dir() {
                     // walked now, so a link inside is found before anything is asked
-                    check_tree(src, &mut self.junctions)?;
+                    check_tree(src, &mut self.junctions, &self.cancel)?;
                 }
                 let size = if rename { RENAME_WEIGHT } else { meta.len() };
                 self.conflicts.push((c, Job { src: src.into(), dst: dst.into(), size, op: if rename { Op::Rename } else { Op::Copy }, replace: false, resume: false }));
@@ -485,6 +494,7 @@ impl Plan {
         while let Some((from, to)) = stack.pop() {
             let rd = std::fs::read_dir(exact(&from)).map_err(|_| HasLink)?;
             for e in rd {
+                go_on(&self.cancel)?;
                 let e = e.map_err(|_| HasLink)?;
                 let m = e.metadata().map_err(|_| HasLink)?;
                 if is_reparse(&m) {
@@ -582,10 +592,11 @@ impl Plan {
 }
 
 /// Check for links even when a name conflict might keep this folder out of the copy.
-fn check_tree(dir: &Path, links: &mut Option<CopyLinks>) -> Result<(), HasLink> {
+fn check_tree(dir: &Path, links: &mut Option<CopyLinks>, cancel: &AtomicBool) -> Result<(), HasLink> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(exact(&d)).map_err(|_| HasLink)? {
+            go_on(cancel)?;
             let e = e.map_err(|_| HasLink)?;
             let m = e.metadata().map_err(|_| HasLink)?;
             if is_reparse(&m) {
@@ -605,13 +616,16 @@ fn check_tree(dir: &Path, links: &mut Option<CopyLinks>) -> Result<(), HasLink> 
 /// Plans `sources` into `dest_dir`: what goes where, and what clashes.
 #[cfg(test)]
 fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names) -> Plan {
-    plan_with(sources, dest_dir, rename, names, false)
+    plan_with(sources, dest_dir, rename, names, false, &Default::default())
 }
 
 /// [`plan`], and whether junctions inside the folders are kept (`Plan::keep_links`).
-fn plan_with(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names, keep_links: bool) -> Plan {
-    let mut p = Plan { keep_links, ..Default::default() };
+fn plan_with(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names, keep_links: bool, cancel: &Arc<AtomicBool>) -> Plan {
+    let mut p = Plan { keep_links, cancel: cancel.clone(), ..Default::default() };
     for s in sources {
+        if go_on(cancel).is_err() {
+            break;
+        }
         p.top(s, dest_dir, rename, names.get(s).map(|n| n.as_os_str()));
     }
     p
@@ -1055,8 +1069,9 @@ pub struct Outcome {
 /// = a move on one volume). Everything it can't do is in the returned leftovers. The journal is
 /// returned open: the caller closes it once `finish` is done (a crash before that leaves it).
 fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: usize, rename: bool) -> (Outcome, Option<Jr>) {
-    let mut p = plan_with(sources, dest_dir, rename, &tracker.names.lock().unwrap(), kind == Transfer::Move && !rename);
-    if !ready(&mut p, sources, dest_dir, tracker) {
+    let mut p = plan_with(sources, dest_dir, rename, &tracker.names.lock().unwrap(), kind == Transfer::Move && !rename, &tracker.cancel);
+    // (a plan that was cut short is no plan: nothing is asked about it and nothing of it is done)
+    if tracker.cancel.load(Ordering::Relaxed) || !ready(&mut p, sources, dest_dir, tracker) {
         return (Outcome { cancelled: true, ..Default::default() }, None);
     }
     let jr = journal_start(kind, rename, tracker.verify_mode(), sources, dest_dir, &p);
@@ -3763,6 +3778,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 9435: the folder was listed to its end before the cancel button was looked at, and the questions came after that.
+    #[test]
+    fn a_cancelled_copy_stops_listing_and_asks_nothing() {
+        let base = base("cancel-plan");
+        let (src, dst) = (base.join("a"), base.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("a")).unwrap();
+        for dir in [&src, &dst.join("a")] {
+            std::fs::write(dir.join("f.txt"), b"x").unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut p = Plan { cancel: cancel.clone(), ..Default::default() };
+        p.top(&src, &dst, false, None);
+        assert!(p.jobs.is_empty() && p.conflicts.is_empty() && p.dirs.is_empty());
+        let none = plan_with(std::slice::from_ref(&src), &dst, false, &Names::new(), false, &cancel);
+        assert!(none.whole.is_empty());
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(plan_with(&[src], &dst, false, &Names::new(), false, &cancel).conflicts.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_folder_left_to_the_shell_gives_its_number_back() {
         let base = base("keep-number");
@@ -3974,7 +4010,7 @@ mod tests {
         crate::junction::point(&from.join("pkg").join("far"), &away).unwrap();
         assert_eq!(copy(&[from.join("pkg")], &base.join("to2"), &tracker(), 1).whole, [from.join("pkg")]);
         std::fs::create_dir_all(to.join("pkg").join("far")).unwrap();
-        assert_eq!(plan_with(&[from.join("pkg")], &to, false, &Names::new(), true).whole, [from.join("pkg")]);
+        assert_eq!(plan_with(&[from.join("pkg")], &to, false, &Names::new(), true, &Default::default()).whole, [from.join("pkg")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
