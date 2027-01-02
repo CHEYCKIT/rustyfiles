@@ -222,7 +222,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 thread_local! { static ID_LISTINGS: Cell<usize> = const { Cell::new(0) }; }
 
 /// A folder's volume serial and, where the file system lists them, its items' file ids by name.
-fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
+fn listed_ids(dir: &Path, cancel: &AtomicBool) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -243,6 +243,9 @@ fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     let mut buf = vec![0u64; 8 * 1024];
     let mut class = FileIdExtdDirectoryRestartInfo;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Err(e) = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } {
             let done = class == FileIdExtdDirectoryInfo && e.code() == ERROR_NO_MORE_FILES.to_hresult();
             return Some((info.dwVolumeSerialNumber, done.then_some(ids)));
@@ -414,16 +417,19 @@ impl Plan {
             // folder onto folder: merge, item by item
             Some(d) if meta.is_dir() && d.is_dir() && !is_reparse(&d) => {
                 self.src_dirs.push(src.into());
+                let cancel = self.cancel.clone();
+                let going = || !cancel.load(Ordering::Relaxed);
                 let items: Vec<(OsString, std::io::Result<std::fs::Metadata>)> =
-                    std::fs::read_dir(exact(src)).and_then(|rd| rd.map(|e| e.map(|e| (e.file_name(), e.metadata()))).collect()).map_err(|_| HasLink)?;
+                    std::fs::read_dir(exact(src)).and_then(|rd| rd.take_while(|_| going()).map(|e| e.map(|e| (e.file_name(), e.metadata()))).collect()).map_err(|_| HasLink)?;
+                go_on(&cancel)?;
                 // each folder listed once instead of up to four opens per item, unless the destination
                 // holds far more than comes in; an item the listings can't answer for is looked at on its own
                 let most = items.len().saturating_mul(64);
                 let listed: HashMap<OsString, std::fs::Metadata> = std::fs::read_dir(exact(dst))
-                    .map(|r| r.take(most + 1).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
+                    .map(|r| r.take(most + 1).take_while(|_| going()).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
                     .unwrap_or_default();
                 // When no names match, reading both folders again for file IDs only delays the copy.
-                let ids = std::cell::LazyCell::new(|| (listed.len() <= most).then(|| listed_ids(src).zip(listed_ids(dst))).flatten());
+                let ids = std::cell::LazyCell::new(|| (listed.len() <= most).then(|| listed_ids(src, &cancel).zip(listed_ids(dst, &cancel))).flatten());
                 let one_file = |name: &OsString| -> Option<bool> {
                     let ((sv, s), (dv, d)) = ids.as_ref()?;
                     if sv != dv {
@@ -1092,9 +1098,14 @@ fn ready(p: &mut Plan, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker) 
             None => return false,
         }
     }
+    // (Cancel while the question stood open, or while a folder that is kept beside the other was listed: nothing is made)
+    let stopped = || tracker.cancel.load(Ordering::Relaxed);
+    if stopped() {
+        return false;
+    }
     let need = p.jobs.iter().filter(|j| j.op == Op::Copy).map(|j| j.size).sum::<u64>().saturating_sub(p.replaced);
-    let ask = |free| tracker.no_room.as_ref().map_or(NoRoom::Anyway, |ask| ask(dest_dir, need, free));
-    if !settle_room(|| short_of_room(need, sources, dest_dir), ask) {
+    let ask = |free| if stopped() { NoRoom::Cancel } else { tracker.no_room.as_ref().map_or(NoRoom::Anyway, |ask| ask(dest_dir, need, free)) };
+    if !settle_room(|| short_of_room(need, sources, dest_dir), ask) || stopped() {
         return false;
     }
     p.jobs = order(std::mem::take(&mut p.jobs));
@@ -3008,7 +3019,7 @@ mod tests {
         assert_eq!(asked, want);
         assert_eq!(p.jobs.iter().map(|j| j.dst.clone()).collect::<Vec<_>>(), vec![dst.join("kaynak/yeni.txt")]);
         // (where the volume lists file ids, the hard link was known from them)
-        let ids = |d: &Path| listed_ids(d).and_then(|(_, ids)| ids);
+        let ids = |d: &Path| listed_ids(d, &Default::default()).and_then(|(_, ids)| ids);
         if let (Some(a), Some(b)) = (ids(&src), ids(&dst.join("kaynak"))) {
             let n = |s: &str| OsString::from(s);
             assert_eq!(a.get(&n("bağlı.txt")), b.get(&n("bağlı.txt")));
@@ -4383,6 +4394,27 @@ mod tests {
         let t = tracker();
         let out = copy(&[base.join("a")], &base.join("a/alt"), &t, 2);
         assert!(out.undo.is_empty() && out.whole == vec![base.join("a")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_at_the_question_keeps_a_folder_from_being_created() {
+        let base = base("stop-before-keep");
+        let (src, dst) = (base.join("items"), base.join("to"));
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("items"), b"old").unwrap();
+        let mut t = tracker();
+        let cancel = t.cancel.clone();
+        t.ask = Some(Box::new(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Some(vec![Resolve::KeepBoth])
+        }));
+        let out = copy(&[src.clone()], &dst, &t, 1);
+        assert!(out.cancelled && out.undo.is_empty() && out.whole.is_empty());
+        assert!(!dst.join("items (2)").exists());
+        assert_eq!(std::fs::read(dst.join("items")).unwrap(), b"old");
+        assert!(src.join("empty").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 
