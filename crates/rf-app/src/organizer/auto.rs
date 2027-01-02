@@ -244,22 +244,24 @@ fn kick(key: &str, cx: &mut App) {
     let rules = super::rules_of_folder(&super::state(cx).file, &want.folder);
     let source = if p.rescan { Source::Scan { root: want.folder.clone(), subfolders: want.tree } } else { Source::Paths(p.paths.iter().cloned().collect()) };
     let attempt = p.attempt;
+    let looked_at = Msg { key: key.to_string(), paths: p.paths.into_iter().collect(), rescan: p.rescan, attempt };
     let protected = super::protected();
     let task = cx.background_spawn(async move {
         super::make_plan(&rules, &source, &skip, &protected, &|| rules_revision.load(Ordering::Relaxed) != revision)
     });
     cx.spawn(async move |cx| {
         let plan = task.await;
-        cx.update(|cx| after_plan(want, revision, plan, attempt, cx));
+        cx.update(|cx| after_plan(want, looked_at, revision, plan, attempt, cx));
     })
     .detach();
 }
 
-fn after_plan(want: Want, revision: u64, plan: Plan, attempt: u8, cx: &mut App) {
+fn after_plan(want: Want, looked_at: Msg, revision: u64, plan: Plan, attempt: u8, cx: &mut App) {
     let plan = cx.update_global::<Auto, _>(|a, cx| a.accept_plan(&cx.global::<super::Organizer>().file, &want, revision, plan));
     let Some(plan) = plan else {
-        // New files may have arrived under the new rules while the old plan was finishing.
-        kick(&want.key, cx);
+        // The files it was made for are looked at again under the rules as they are now, with any that arrived meanwhile; nothing
+        // else would look at them before the folder's next change. (A folder no longer watched is left out there.)
+        on_msg(looked_at, cx);
         return;
     };
     let steps = plan.steps;
