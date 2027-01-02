@@ -490,10 +490,12 @@ struct PasteQueue(mpsc::UnboundedSender<PasteJob>);
 
 impl Global for PasteQueue {}
 
-/// Keep the panel open only for text picks (Emoji, Kaomoji, Symbols) when the setting is on (issue 5761).
-/// Clipboard history picks always close the panel, matching Windows' panel.
+/// Keep the panel open for clipboard picks (issue 9375), and for text picks when the setting is on (issue 5761).
 fn should_dismiss_after_choice(stay_open: bool, choice: &Choice) -> bool {
-    !stay_open || !matches!(choice, Choice::Text(..))
+    match choice {
+        Choice::Clipboard(_) => false,
+        Choice::Text(..) => !stay_open,
+    }
 }
 
 /// Serializes pastes on one ordered queue so rapid Enter presses or clicks while the panel stays open never overlap
@@ -519,8 +521,15 @@ fn paste_queue(cx: &mut App) -> mpsc::UnboundedSender<PasteJob> {
                     continue;
                 }
             }
+            if let Choice::Clipboard(id) = job.choice {
+                let task = cx.update(|cx| clip_panel::copy_entry(id, cx));
+                if let Some(task) = task {
+                    let _ = task.await;
+                }
+                continue;
+            }
             let task = cx.update(|cx| match job.choice {
-                Choice::Clipboard(id) => clip_panel::paste_entry(id, job.target, cx),
+                Choice::Clipboard(_) => unreachable!(),
                 Choice::Text(text, id) => {
                     let listener = clip_panel::listener(cx);
                     let (target, owner, history) = (job.target, job.owner, job.history);
@@ -592,16 +601,16 @@ mod tests {
     use super::{Choice, Press, Tab, View, press, request_windows, should_dismiss_after_choice, token};
 
     #[test]
-    fn text_picks_stay_open_only_when_enabled_and_clipboard_always_closes() {
+    fn text_picks_stay_open_when_enabled_and_clipboard_stays_open() {
         let emoji = Choice::Text("😀".into(), Some(1));
         let symbol = Choice::Text("→".into(), None);
         let clip = Choice::Clipboard(42);
         assert!(should_dismiss_after_choice(false, &emoji));
         assert!(should_dismiss_after_choice(false, &symbol));
-        assert!(should_dismiss_after_choice(false, &clip));
+        assert!(!should_dismiss_after_choice(false, &clip));
         assert!(!should_dismiss_after_choice(true, &emoji));
         assert!(!should_dismiss_after_choice(true, &symbol));
-        assert!(should_dismiss_after_choice(true, &clip));
+        assert!(!should_dismiss_after_choice(true, &clip));
     }
 
     #[test]
