@@ -408,6 +408,11 @@ fn track(cx: &mut App, transfer: u64, title: String, dest: Option<PathBuf>) {
         move |tracker| {
             let mut cancelled = false;
             loop {
+                // (looked at every time round: a steady transfer reports more often than the wait below ends, and never got to it)
+                if !cancelled && tracker.cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    nearby.cancel(transfer);
+                }
                 match rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(Step::Progress(done, total)) => {
                         tracker.bytes.set(done, total);
@@ -417,12 +422,7 @@ fn track(cx: &mut App, transfer: u64, title: String, dest: Option<PathBuf>) {
                     Ok(Step::End(r)) if r.ok => return Ok(true),
                     Ok(Step::End(r)) if r.cancelled || cancelled => return Ok(false),
                     Ok(Step::End(r)) => return Err(anyhow::anyhow!("{}", failure_text(r.error.as_deref()))),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !cancelled && tracker.cancel.load(Ordering::Relaxed) {
-                            cancelled = true;
-                            nearby.cancel(transfer);
-                        }
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     // (Ferry stopped meanwhile)
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
                 }

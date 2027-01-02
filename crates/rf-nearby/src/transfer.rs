@@ -60,7 +60,9 @@ fn walk(path: &Path, rel: String, items: &mut Vec<Item>, sources: &mut Vec<Optio
     } else if meta.is_dir() {
         // (the Mac keeps a folder's own icon in a file named "Icon" and a carriage return, which the other side refuses with everything
         // else in the offer. The picture is in the file's resource fork, which is not sent, so nothing is lost: issue #8544)
-        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().filter(|e| e.file_name() != "Icon\r").collect();
+        // (an entry that cannot be read is an error: left out, the folder arrived without it and both sides called it complete)
+        let mut children: Vec<_> = std::fs::read_dir(path).and_then(|d| d.collect::<std::io::Result<_>>()).with_context(|| format!("cannot read {}", path.display()))?;
+        children.retain(|e: &std::fs::DirEntry| e.file_name() != "Icon\r");
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(Item { path: rel.clone(), dir: true, mtime, ..Default::default() });
@@ -1133,10 +1135,8 @@ async fn pair(
     proto::write_frame(send, &PairConfirm { ok: mine }).await?;
     let theirs: PairConfirm = tokio::time::timeout(DECISION, proto::read_frame(recv)).await.map_err(|_| anyhow!("no answer"))??;
     let _ = send.finish();
-    let ok = mine && theirs.ok;
-    if ok {
-        inner.trust_device(peer_id, peer_name, fp);
-    }
+    // (a device that could not be written down is not trusted, and is not called paired)
+    let ok = mine && theirs.ok && inner.trust_device(peer_id, peer_name, fp);
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     inner.listener.paired(peer_id.to_string(), ok);
     Ok(())

@@ -574,13 +574,16 @@ impl Inner {
         self.trust.lock().unwrap_or_else(|e| e.into_inner()).trusts(fingerprint)
     }
 
-    pub(crate) fn trust_device(&self, id: &str, name: &str, fingerprint: &str) {
+    /// Keeps a device as trusted; false when it could not be written to the file, and so is not.
+    pub(crate) fn trust_device(&self, id: &str, name: &str, fingerprint: &str) -> bool {
         let name = if name.is_empty() { self.peers.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string()) } else { name.to_string() };
         let device = trust::TrustedDevice { id: id.to_string(), name, fingerprint: fingerprint.to_string(), ..Default::default() };
-        if let Err(e) = self.trust.lock().unwrap_or_else(|e| e.into_inner()).add(device) {
+        let kept = self.trust.lock().unwrap_or_else(|e| e.into_inner()).add(device);
+        if let Err(e) = &kept {
             log::warn!("nearby: cannot keep the trusted device: {e}");
         }
         self.notify_peers();
+        kept.is_ok()
     }
 
     /// Registers an offer and tells the listener; the receiver gets the user's answer (a folder, or None for no).
