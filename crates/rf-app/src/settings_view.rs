@@ -8438,12 +8438,20 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         s.shell_clip_panel,
         |s, v| s.shell_clip_panel = v,
         || {
-            vec![Kid::of(sub(
-                p,
-                t!("Sabitlenenler yeniden başlatınca da kalsın"),
-                Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
-                sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
-            ))]
+            vec![
+                Kid::of(sub(
+                    p,
+                    t!("Sabitlenenler yeniden başlatınca da kalsın"),
+                    Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
+                    sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
+                )),
+                Kid::of(sub(
+                    p,
+                    t!("Tıklayınca sadece kopyala, yapıştırma"),
+                    Some(t!("Pano geçmişindeki bir öğeye tıklamak onu yalnızca kopyalar; otomatik yapıştırmaz ve paneli açık tutar.")),
+                    sw("clipboard-copy-only", p, s.clip_copy_only, |s, v| s.clip_copy_only = v),
+                )),
+            ]
         },
         cx,
     );
