@@ -2869,6 +2869,9 @@ pub struct Settings {
     /// The clipboard history's pinned entries are also kept in an encrypted file, so they are there after a restart (discussion 5037).
     /// Off by default: the history is in memory only.
     pub clip_keep_pins: bool,
+    /// Clicking an entry in the clipboard history copies it without auto-pasting or closing the panel (issue 9375).
+    #[serde(default)]
+    pub clip_copy_only: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
     /// Wider spacing between tray icons in the Dock (off; issue 7357).
@@ -3824,6 +3827,7 @@ impl Default for Settings {
             dock_win_search: false,
             shell_clip_panel: false,
             clip_keep_pins: false,
+            clip_copy_only: false,
             dock_tray_compact: false,
             dock_tray_wide: false,
             dock_tray_two_rows: false,
