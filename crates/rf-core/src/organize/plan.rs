@@ -322,6 +322,11 @@ fn covers(u: &Usable, rule: &Rule, parent: &str) -> bool {
 }
 
 pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
+    plan_with_cancel(rules, facts, ctx, &|| false)
+}
+
+/// Stop without returning a partial list of moves when the rules change during planning.
+pub fn plan_with_cancel(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext, cancelled: &dyn Fn() -> bool) -> Plan {
     let mut out = Plan::default();
     // The protected places, normalized once for the whole run: they do not change while it
     // runs, and every file below is asked about against them.
@@ -356,6 +361,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     let fold_names = usable.iter().any(|u| u.prepared.needs_folded());
     let mut cands: Vec<Cand> = Vec::new();
     for (fi, f) in facts.iter().enumerate() {
+        if cancelled() {
+            return Plan::default();
+        }
         if f.hidden || is_partial_download(&f.name) {
             out.ignored += 1;
             continue;
@@ -388,6 +396,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     // 2. loops: would a rule of the same folder take the result again?
     let mut looping: HashSet<usize> = HashSet::new();
     for c in &cands {
+        if cancelled() {
+            return Plan::default();
+        }
         // A rule already known to loop is reported once and makes no steps, so its other
         // files are not cloned and checked again.
         if looping.contains(&c.rule) {
@@ -428,6 +439,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     // files wanting one name do not each walk the taken numbers again from the plain name.
     let mut next_clash: HashMap<String, u32> = HashMap::new();
     for c in cands {
+        if cancelled() {
+            return Plan::default();
+        }
         if looping.contains(&c.rule) {
             continue;
         }
@@ -470,6 +484,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             dest_norm = norm(&dest);
         }
         let ok = loop {
+            if cancelled() {
+                return Plan::default();
+            }
             if n > MAX_CLASH {
                 break false;
             }
@@ -584,6 +601,23 @@ mod tests {
 
     fn to_pics() -> Action {
         Action::MoveTo { folder: PathBuf::from(PICS) }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cancelling_while_checking_names_stops_the_search_and_discards_earlier_moves() {
+        let checks = std::cell::Cell::new(0);
+        let exists = |_: &Path| {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        let protected = prot();
+        let ctx = PlanContext::new(T0, classify, &exists, &protected);
+        let rules = [rule(1, "photos", vec![ext(&["jpg"])], to_pics())];
+        let facts = [file(DL, "a.jpg"), file(DL, "b.jpg")];
+        let plan = plan_with_cancel(&rules, &facts, &ctx, &|| checks.get() >= 2);
+        assert_eq!(checks.get(), 2);
+        assert!(plan.steps.is_empty());
     }
 
     #[test]
