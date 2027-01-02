@@ -322,12 +322,18 @@ pub enum Source {
 
 /// Collects the facts and makes the plan. Blocking: run it off the UI thread.
 pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Plan {
+    if cancelled() {
+        return Plan::default();
+    }
     // A rule whose folder is protected only once the path is resolved is left out here and reported
     // like the others the engine refuses.
     let mut rules: Vec<Rule> = rules.to_vec();
     let mut resolved: Vec<(u32, String, rf_core::organize::Unusable)> = Vec::new();
     let real_protected = real_places(protected);
     for r in rules.iter_mut().filter(|r| r.enabled) {
+        if cancelled() {
+            return Plan::default();
+        }
         if protected.refuse(&r.folder, r.subfolders).is_none()
             && let Some(why) = refusal_with_real(protected, &real_protected, &r.folder, r.subfolders)
         {
@@ -338,21 +344,33 @@ pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashS
     let mut facts: Vec<FileFact> = match source {
         Source::Scan { root, subfolders } if refusal_with_real(protected, &real_protected, root, *subfolders).is_none() => rf_win::organize::scan(root, *subfolders, classify, protected, cancelled),
         Source::Scan { .. } => Vec::new(),
-        Source::Paths(paths) => rf_win::organize::facts_for_paths(paths, classify),
+        Source::Paths(paths) => {
+            let mut facts = Vec::new();
+            for batch in paths.chunks(32) {
+                if cancelled() {
+                    return Plan::default();
+                }
+                facts.extend(rf_win::organize::facts_for_paths(batch, classify));
+            }
+            facts
+        }
     };
+    if cancelled() {
+        return Plan::default();
+    }
     if !skip.is_empty() {
         facts.retain(|f| !skip.contains(&norm(&f.path)));
     }
-    let mut plan = plan_facts(&rules, &facts, protected);
+    let mut plan = plan_facts(&rules, &facts, protected, cancelled);
     plan.unusable.extend(resolved);
     plan
 }
 
-pub fn plan_facts(rules: &[Rule], facts: &[FileFact], protected: &ProtectedPaths) -> Plan {
+pub fn plan_facts(rules: &[Rule], facts: &[FileFact], protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Plan {
     let exists = |p: &Path| rf_win::organize::exists(p);
     let mut ctx = PlanContext::new(now_ms(), classify, &exists, protected);
     ctx.kind_labels = kind_labels();
-    rf_core::organize::plan(rules, facts, &ctx)
+    rf_core::organize::plan::plan_with_cancel(rules, facts, &ctx, cancelled)
 }
 
 /// A new rule for the editor to start from: nothing chosen yet but the folder.

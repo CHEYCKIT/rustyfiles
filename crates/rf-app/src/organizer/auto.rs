@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -16,7 +17,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::RulesFile;
-use rf_core::organize::{Dest, ProtectedPaths, Rule};
+use rf_core::organize::{Dest, Plan, ProtectedPaths};
 use rf_win::tree_watch::TreeWatch;
 use rf_win::watch::DirWatch;
 
@@ -110,6 +111,7 @@ struct Watch {
 
 #[derive(Default)]
 struct Auto {
+    rules_revision: Arc<AtomicU64>,
     wants: Vec<Want>,
     watches: Vec<Watch>,
     pending: HashMap<String, Pending>,
@@ -121,9 +123,35 @@ struct Auto {
 }
 impl Global for Auto {}
 
+impl Auto {
+    fn rules_changed(&self) {
+        self.rules_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn accept_plan(&mut self, file: &RulesFile, want: &Want, revision: u64, mut plan: Plan) -> Option<Plan> {
+        // The rules can change after the worker's last check, before the app gets its plan.
+        if revision != self.rules_revision.load(Ordering::Relaxed) || !file.auto_enabled || !self.wants.contains(want) {
+            self.running.remove(&want.key);
+            return None;
+        }
+        // Manual rules help decide which rule wins, but only automatic rules may run here.
+        let automatic: HashMap<_, _> = file.rules.iter()
+            .filter(|r| r.enabled && r.auto && !r.needs_manual_run() && norm(&r.folder) == want.key)
+            .map(|r| (r.id, r.validate().is_ok())).collect();
+        plan.steps.retain(|s| automatic.get(&s.rule_id) == Some(&true));
+        plan.loops.retain(|(id, _)| automatic.contains_key(id));
+        plan.unusable.retain(|(id, _, _)| automatic.contains_key(id));
+        Some(plan)
+    }
+}
+
 /// Brings the watchers in line with the rules. Cheap to call after every change of the rules:
 /// nothing is restarted unless the set of watched folders changed.
 pub fn sync(cx: &mut App) {
+    // Changing a destination can leave every watcher exactly as it was.
+    if let Some(a) = cx.try_global::<Auto>() {
+        a.rules_changed();
+    }
     // helpers (dock, file dialogs) never watch; neither does a second copy running beside the real one
     // on the real rules (a test copy has a settings folder of its own: its rules are its own)
     if crate::background::side_process() || (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none()) {
@@ -211,42 +239,41 @@ fn kick(key: &str, cx: &mut App) {
     a.running.insert(key.to_string());
     a.produced.retain(|(at, _)| at.elapsed() < PRODUCED_FOR);
     let skip: HashSet<String> = a.produced.iter().map(|(_, n)| n.clone()).collect();
-    let rules: Vec<Rule> = super::rules_of_folder(&super::state(cx).file, &want.folder);
+    let rules_revision = a.rules_revision.clone();
+    let revision = rules_revision.load(Ordering::Relaxed);
+    let rules = super::rules_of_folder(&super::state(cx).file, &want.folder);
     let source = if p.rescan { Source::Scan { root: want.folder.clone(), subfolders: want.tree } } else { Source::Paths(p.paths.iter().cloned().collect()) };
     let attempt = p.attempt;
     let protected = super::protected();
-    let task = cx.background_spawn({
-        let rules = rules.clone();
-        async move { super::make_plan(&rules, &source, &skip, &protected, &|| false) }
+    let task = cx.background_spawn(async move {
+        super::make_plan(&rules, &source, &skip, &protected, &|| rules_revision.load(Ordering::Relaxed) != revision)
     });
-    let key = key.to_string();
     cx.spawn(async move |cx| {
         let plan = task.await;
-        cx.update(|cx| after_plan(key, want, rules, plan, attempt, cx));
+        cx.update(|cx| after_plan(want, revision, plan, attempt, cx));
     })
     .detach();
 }
 
-fn after_plan(key: String, want: Want, rules: Vec<Rule>, plan: rf_core::organize::Plan, attempt: u8, cx: &mut App) {
-    // a rule the user did not set to run by itself only takes part in deciding who wins
-    let auto_ids: HashSet<u32> = rules.iter().filter(|r| r.auto && !r.needs_manual_run()).map(|r| r.id).collect();
-    let mut steps = plan.steps;
-    steps.retain(|s| auto_ids.contains(&s.rule_id));
+fn after_plan(want: Want, revision: u64, plan: Plan, attempt: u8, cx: &mut App) {
+    let plan = cx.update_global::<Auto, _>(|a, cx| a.accept_plan(&cx.global::<super::Organizer>().file, &want, revision, plan));
+    let Some(plan) = plan else {
+        // New files may have arrived under the new rules while the old plan was finishing.
+        kick(&want.key, cx);
+        return;
+    };
+    let steps = plan.steps;
     // a rule that cannot work is said once per session, in the Status Center
     let mut complaints: Vec<(u32, String)> = Vec::new();
     for (id, name) in &plan.loops {
-        if auto_ids.contains(id) {
-            complaints.push((*id, format!("«{name}»: {}", t!("kural kendi sonucunu yeniden yakalıyor; çalıştırılmadı. Koşulu daraltın ya da dosyaları başka bir klasöre gönderin."))));
-        }
+        complaints.push((*id, format!("«{name}»: {}", t!("kural kendi sonucunu yeniden yakalıyor; çalıştırılmadı. Koşulu daraltın ya da dosyaları başka bir klasöre gönderin."))));
     }
     for (id, name, why) in &plan.unusable {
-        if auto_ids.contains(id) {
-            let why = match why {
-                rf_core::organize::Unusable::Problem(p) => crate::i18n::td(p.text()),
-                rf_core::organize::Unusable::Refused(r) => crate::i18n::td(r.text()),
-            };
-            complaints.push((*id, format!("«{name}»: {why}")));
-        }
+        let why = match why {
+            rf_core::organize::Unusable::Problem(p) => crate::i18n::td(p.text()),
+            rf_core::organize::Unusable::Refused(r) => crate::i18n::td(r.text()),
+        };
+        complaints.push((*id, format!("«{name}»: {why}")));
     }
     {
         let a = cx.global_mut::<Auto>();
@@ -263,11 +290,11 @@ fn after_plan(key: String, want: Want, rules: Vec<Rule>, plan: rf_core::organize
         crate::status_center::start(cx, t!("Dosya düzenleyici").to_string(), move |_| anyhow::bail!("{msg}"));
     }
     if steps.is_empty() {
-        done(&key, cx);
+        done(&want.key, cx);
         return;
     }
     let label = rf_core::history::display_name(&want.folder);
-    let key2 = key.clone();
+    let key2 = want.key;
     super::start_run(
         RunSpec {
             steps,
@@ -315,9 +342,9 @@ fn retry_later(key: String, paths: Vec<PathBuf>, rescan: bool, after: Duration, 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: gpui's own `test` attribute would come with it)
-    use super::{Msg, Pending, wanted, wanted_and_missing};
+    use super::{Auto, Msg, Ordering, Pending, Want, wanted, wanted_and_missing};
     use rf_core::organize::store::RulesFile;
-    use rf_core::organize::{Action, Condition, ProtectedPaths, Rule};
+    use rf_core::organize::{Action, Condition, FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule};
     use std::path::PathBuf;
 
     fn rule(id: u32, folder: &str, auto: bool, sub: bool) -> Rule {
@@ -343,6 +370,52 @@ mod tests {
 
     fn prot() -> ProtectedPaths {
         ProtectedPaths { user_profile: Some(PathBuf::from(r"C:\Users\Ali")), windows: Some(PathBuf::from(r"C:\Windows")), ..ProtectedPaths::default() }
+    }
+
+    fn pending_move() -> (Auto, RulesFile, Want, u64, Plan) {
+        let file = file(true, vec![rule(1, r"C:\Users\Ali\Downloads", true, false)]);
+        let protected = prot();
+        let want = wanted(&file, &protected, &|_| true).remove(0);
+        let mut a = Auto::default();
+        a.wants.push(want.clone());
+        a.running.insert(want.key.clone());
+        let revision = a.rules_revision.load(Ordering::Relaxed);
+        let fact = FileFact::new(want.folder.join("a.jpg"), 1, 0, 0, FileKind::Image);
+        let ctx = PlanContext::new(0, super::super::classify, &|_| false, &protected);
+        let plan = rf_core::organize::plan(&file.rules, &[fact], &ctx);
+        assert_eq!(plan.steps.len(), 1);
+        (a, file, want, revision, plan)
+    }
+
+    #[test]
+    fn turning_off_automatic_rules_discards_a_move_planned_before_the_switch() {
+        let (mut a, mut file, want, revision, plan) = pending_move();
+        file.auto_enabled = false;
+        a.rules_changed();
+        a.wants.clear();
+        assert!(a.accept_plan(&file, &want, revision, plan).is_none());
+        assert!(!a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn changing_the_destination_discards_the_old_move_even_with_the_same_watcher() {
+        let (mut a, mut file, want, revision, plan) = pending_move();
+        file.rules[0].action = Action::MoveTo { folder: PathBuf::from(r"D:\Other") };
+        a.rules_changed();
+        assert_eq!(a.wants, wanted(&file, &prot(), &|_| true));
+        assert!(a.accept_plan(&file, &want, revision, plan).is_none());
+        assert!(!a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn a_folder_can_run_again_after_its_old_plan_is_discarded() {
+        let (mut a, file, want, revision, plan) = pending_move();
+        a.wants.clear();
+        assert!(a.accept_plan(&file, &want, revision, plan.clone()).is_none());
+        a.wants.push(want.clone());
+        assert!(a.running.insert(want.key.clone()));
+        assert_eq!(a.accept_plan(&file, &want, revision, plan.clone()), Some(plan));
+        assert!(a.running.contains(&want.key));
     }
 
     #[test]
