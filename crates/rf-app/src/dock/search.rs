@@ -25,6 +25,14 @@ pub enum Files {
     Silent,
 }
 
+impl Files {
+    /// Whether the files of the query before this one may stay on screen: only while this query's own answer is still to come. Once it
+    /// is known that none will come, an Enter would open a file of another search (issue 9430).
+    pub fn keeps_earlier_rows(self) -> bool {
+        matches!(self, Files::Pending | Files::Done(_))
+    }
+}
+
 /// A row of the result list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
@@ -265,6 +273,15 @@ mod tests {
         let chosen = Selection::at(&first, 0);
         let second = entries("", &local, &[file("C:\\a.txt"), file("C:\\b.txt")], Files::Done(Index::Ready));
         assert_eq!(titles(&second)[chosen.index(&second)], "C:\\b.txt");
+    }
+
+    #[test]
+    fn files_of_an_earlier_query_go_when_no_answer_will_come() {
+        assert!(Files::Pending.keeps_earlier_rows());
+        assert!(Files::Done(Index::Ready).keeps_earlier_rows());
+        for s in [Files::Idle, Files::NoMain, Files::Starting, Files::Silent] {
+            assert!(!s.keeps_earlier_rows(), "{s:?}");
+        }
     }
 
     #[test]

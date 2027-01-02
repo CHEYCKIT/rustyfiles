@@ -1123,6 +1123,9 @@ impl StartView {
     }
 
     fn rebuild_entries(&mut self) {
+        if !self.files_state.keeps_earlier_rows() {
+            self.files.clear();
+        }
         self.entries = std::rc::Rc::new(search::entries(&self.query, &self.ranking, &self.local, &self.files, self.files_state));
         self.sel_ix = self.selection.index(&self.entries);
     }
