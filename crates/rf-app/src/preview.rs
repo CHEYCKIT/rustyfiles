@@ -3090,8 +3090,7 @@ impl Preview {
             let hp = path.clone();
             div()
                 .w_full()
-                .h(px(if fill { 232. } else { picture_h }))
-                .flex_shrink_0()
+                .map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)).flex_shrink_0() })
                 .rounded(theme::RADIUS)
                 .bg(gpui::black())
                 .child(
