@@ -29,6 +29,8 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// A file that was in use or too new is looked at again after this, up to [`ATTEMPTS`] times.
 const RETRY_AFTER: Duration = Duration::from_secs(12);
 const ATTEMPTS: u8 = 20;
+/// How long a folder that could not be watched waits for the next try.
+const WATCH_AGAIN: Duration = Duration::from_secs(60);
 /// What a capped run left is looked at again after this.
 const CONTINUE_AFTER: Duration = Duration::from_secs(2);
 /// Files a run made are left alone by the watcher for this long (a chain of rules cannot go
@@ -105,6 +107,7 @@ impl Pending {
 }
 
 struct Watch {
+    key: String,
     _dir: Option<DirWatch>,
     _tree: Option<TreeWatch>,
 }
@@ -114,6 +117,8 @@ struct Auto {
     rules_revision: Arc<AtomicU64>,
     wants: Vec<Want>,
     watches: Vec<Watch>,
+    /// A look at the folders that could not be watched is on its way.
+    retrying: bool,
     pending: HashMap<String, Pending>,
     running: HashSet<String>,
     produced: VecDeque<(Instant, String)>,
@@ -124,6 +129,10 @@ struct Auto {
 impl Global for Auto {}
 
 impl Auto {
+    fn missing(&self) -> Vec<Want> {
+        unwatched(&self.wants, &self.watches.iter().map(|w| w.key.as_str()).collect::<Vec<_>>())
+    }
+
     fn rules_changed(&self) {
         self.rules_revision.fetch_add(1, Ordering::Relaxed);
     }
@@ -189,31 +198,72 @@ pub fn sync(cx: &mut App) {
         .detach();
     }
     let tx = cx.global::<Auto>().tx.clone();
-    let mut watches = Vec::new();
-    for w in &wants {
-        let Some(tx) = tx.clone() else { break };
-        let tx = Mutex::new(tx);
-        let (key, folder) = (w.key.clone(), w.folder.clone());
-        let send = move |paths: Vec<PathBuf>, rescan: bool| {
-            let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
-        };
-        if w.tree {
-            match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
-                Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
-            }
-        } else {
-            match rf_win::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)) {
-                Ok(d) => watches.push(Watch { _dir: Some(d), _tree: None }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
-            }
-        }
-    }
+    let watches = tx.map(|tx| wants.iter().filter_map(|w| watch(w, tx.clone())).collect()).unwrap_or_default();
     cx.update_global::<Auto, _>(|a, _| {
         a.wants = wants;
         a.watches = watches;
         a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
     });
+    watch_the_rest(cx);
+}
+
+fn watch(w: &Want, tx: UnboundedSender<Msg>) -> Option<Watch> {
+    let tx = Mutex::new(tx);
+    let (key, folder) = (w.key.clone(), w.folder.clone());
+    let send = move |paths: Vec<PathBuf>, rescan: bool| {
+        let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
+    };
+    let made = if w.tree {
+        rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)).map(|t| (None, Some(t)))
+    } else {
+        rf_win::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)).map(|d| (Some(d), None))
+    };
+    match made {
+        Ok((dir, tree)) => Some(Watch { key: w.key.clone(), _dir: dir, _tree: tree }),
+        Err(e) => {
+            log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display());
+            None
+        }
+    }
+}
+
+/// The wanted folders nothing watches.
+fn unwatched(wants: &[Want], watched: &[&str]) -> Vec<Want> {
+    wants.iter().filter(|w| !watched.contains(&w.key.as_str())).cloned().collect()
+}
+
+/// Tries the folders that could not be watched again, once a minute, until each is watched or no longer wanted: the rules stay the
+/// same, so nothing else would, and such a rule did nothing for the rest of the session (issue 9431). Off the UI thread: the folder
+/// may be on a drive that answers slowly.
+fn watch_the_rest(cx: &mut App) {
+    let a = cx.global_mut::<Auto>();
+    if a.retrying || a.missing().is_empty() {
+        return;
+    }
+    a.retrying = true;
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(WATCH_AGAIN).await;
+            let (missing, tx) = cx.update(|cx| {
+                let a = cx.global_mut::<Auto>();
+                let missing = a.missing();
+                a.retrying = !missing.is_empty();
+                (missing, a.tx.clone())
+            });
+            let Some(tx) = tx.filter(|_| !missing.is_empty()) else { return };
+            let made = cx.background_executor().spawn(async move { missing.into_iter().filter_map(|w| Some((watch(&w, tx.clone())?, w))).collect::<Vec<_>>() }).await;
+            cx.update(|cx| {
+                let a = cx.global_mut::<Auto>();
+                for (watch, want) in made {
+                    // (the rules may have changed meanwhile)
+                    if a.missing().contains(&want) {
+                        a.watches.push(watch);
+                    }
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 fn on_msg(msg: Msg, cx: &mut App) {
@@ -344,7 +394,7 @@ fn retry_later(key: String, paths: Vec<PathBuf>, rescan: bool, after: Duration, 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: gpui's own `test` attribute would come with it)
-    use super::{Auto, Msg, Ordering, Pending, Want, wanted, wanted_and_missing};
+    use super::{Auto, Msg, Ordering, Pending, Want, unwatched, wanted, wanted_and_missing};
     use rf_core::organize::store::RulesFile;
     use rf_core::organize::{Action, Condition, FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule};
     use std::path::PathBuf;
@@ -418,6 +468,14 @@ mod tests {
         assert!(a.running.insert(want.key.clone()));
         assert_eq!(a.accept_plan(&file, &want, revision, plan.clone()), Some(plan));
         assert!(a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn a_wanted_folder_without_a_watcher_is_tried_again() {
+        let want = |key: &str| Want { key: key.into(), folder: PathBuf::from(key), tree: false };
+        let wants = [want("a"), want("b")];
+        assert_eq!(unwatched(&wants, &["a"]), [want("b")]);
+        assert!(unwatched(&wants, &["b", "a"]).is_empty());
     }
 
     #[test]
