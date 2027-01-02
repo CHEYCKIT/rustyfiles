@@ -3860,6 +3860,9 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Git alt menüsü (depo başlat, klonla)"), m.git_menu, |s, v| s.menu.git_menu = v),
                 (t!("Aç"), m.open, |s, v| s.menu.open = v),
                 (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
+                // (Linux has no share sheet and never shows the button)
+                #[cfg(not(target_os = "linux"))]
+                (t!("Paylaş"), m.share, |s, v| s.menu.share = v),
                 (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
                 (t!("Gizli öğeleri göster"), m.show_hidden, |s, v| s.menu.show_hidden = v),
                 (t!("Sayfa düzeni"), m.layout, |s, v| s.menu.layout = v),

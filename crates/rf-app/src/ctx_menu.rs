@@ -1201,6 +1201,7 @@ impl FolderView {
         // quick bar, which stayed there with the switch off.
         quick.retain(|q| match q.icon {
             L::Wrench => !explorer_theme && mp.properties,
+            L::Share2 => mp.share,
             L::ClipboardPaste => !explorer_theme,
             _ => true,
         });
@@ -1371,8 +1372,8 @@ impl FolderView {
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
         let mut quick = self.quick_clipboard(me, false);
-        // (the same Properties switch as in the menu of an item, issue 5140)
-        quick.retain(|q| q.icon != L::Wrench || mp.properties);
+        // (the same Properties and Share switches as in the menu of an item, issues 5140 and 9418)
+        quick.retain(|q| (q.icon != L::Wrench || mp.properties) && (q.icon != L::Share2 || mp.share));
         Menu { quick, items: v }
     }
 

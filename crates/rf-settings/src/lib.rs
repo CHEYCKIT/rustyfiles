@@ -1022,6 +1022,8 @@ pub struct MenuPrefs {
     pub open_plain_icon: bool,
     /// Show the "Properties" item in the context menu.
     pub properties: bool,
+    /// Show Share in the context menu (issue 9418); the toolbar's share button has its own switch.
+    pub share: bool,
     /// Show the "Refresh" item in the context menu.
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
@@ -1078,6 +1080,7 @@ impl Default for MenuPrefs {
             open: true,
             open_plain_icon: false,
             properties: true,
+            share: true,
             refresh: true,
             show_hidden: true,
             layout: true,
