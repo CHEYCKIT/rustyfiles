@@ -215,7 +215,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 thread_local! { static ID_LISTINGS: Cell<usize> = const { Cell::new(0) }; }
 
 /// A folder's volume serial and, where the file system lists them, its items' file ids by name.
-fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
+fn listed_ids(dir: &Path, stopped: &dyn Fn() -> bool) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -236,6 +236,9 @@ fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     let mut buf = vec![0u64; 8 * 1024];
     let mut class = FileIdExtdDirectoryRestartInfo;
     loop {
+        if stopped() {
+            return None;
+        }
         if let Err(e) = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } {
             let done = class == FileIdExtdDirectoryInfo && e.code() == ERROR_NO_MORE_FILES.to_hresult();
             return Some((info.dwVolumeSerialNumber, done.then_some(ids)));
@@ -271,7 +274,7 @@ struct HasLink;
 impl Plan {
     /// Plans one top-level source; on a link inside it, nothing of it is kept and it goes to
     /// the shell whole. `name`: the one it arrives under, when that is not its own.
-    fn top(&mut self, src: &Path, dest_dir: &Path, rename: bool, name: Option<&std::ffi::OsStr>) {
+    fn top(&mut self, src: &Path, dest_dir: &Path, rename: bool, name: Option<&std::ffi::OsStr>, stopped: &dyn Fn() -> bool) {
         let Some(name) = name.or(src.file_name()) else {
             self.whole.push(src.to_path_buf());
             return;
@@ -290,7 +293,7 @@ impl Plan {
             return;
         }
         let mut sub = Plan { taken: std::mem::take(&mut self.taken), keep_links: self.keep_links, ..Default::default() };
-        match sub.visit(src, &dst, &meta, rename) {
+        match sub.visit(src, &dst, &meta, rename, stopped) {
             Ok(()) => {
                 self.taken = std::mem::take(&mut sub.taken);
                 self.dirs.extend(sub.dirs);
@@ -316,16 +319,19 @@ impl Plan {
         }
     }
 
-    fn visit(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata, rename: bool) -> Result<(), HasLink> {
-        self.visit_known(src, dst, meta, rename, None)
+    fn visit(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata, rename: bool, stopped: &dyn Fn() -> bool) -> Result<(), HasLink> {
+        self.visit_known(src, dst, meta, rename, None, stopped)
     }
 
     /// [`Plan::visit`] with what a merge's listings said of `dst`: its metadata, and whether it is `src` itself.
-    fn visit_known(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata, rename: bool, known: Option<(std::fs::Metadata, bool)>) -> Result<(), HasLink> {
+    fn visit_known(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata, rename: bool, known: Option<(std::fs::Metadata, bool)>, stopped: &dyn Fn() -> bool) -> Result<(), HasLink> {
+        if stopped() {
+            return Ok(());
+        }
         // already planned by another source of this transfer (same name from two folders)
         if self.taken.contains(&key(dst)) {
             let free = self.free_name(dst, meta.is_dir());
-            return self.visit(src, &free, meta, rename);
+            return self.visit(src, &free, meta, rename, stopped);
         }
         let (there, same) = match known {
             Some((d, same)) => (Some(d), same),
@@ -348,7 +354,7 @@ impl Plan {
                 self.undo.push((src.into(), dst.into()));
             }
             None if meta.is_dir() => {
-                self.new_tree(src, dst)?;
+                self.new_tree(src, dst, stopped)?;
                 self.undo.push((src.into(), dst.into()));
             }
             None => {
@@ -360,15 +366,23 @@ impl Plan {
             Some(d) if meta.is_dir() && d.is_dir() && !is_reparse(&d) => {
                 self.src_dirs.push(src.into());
                 let items: Vec<(OsString, std::io::Result<std::fs::Metadata>)> =
-                    std::fs::read_dir(exact(src)).and_then(|rd| rd.map(|e| e.map(|e| (e.file_name(), e.metadata()))).collect()).map_err(|_| HasLink)?;
+                    std::fs::read_dir(exact(src)).and_then(|rd| rd.take_while(|_| !stopped()).map(|e| e.map(|e| (e.file_name(), e.metadata()))).collect()).map_err(|_| HasLink)?;
+                if stopped() {
+                    return Ok(());
+                }
                 // each folder listed once instead of up to four opens per item, unless the destination
                 // holds far more than comes in; an item the listings can't answer for is looked at on its own
                 let most = items.len().saturating_mul(64);
                 let listed: HashMap<OsString, std::fs::Metadata> = std::fs::read_dir(exact(dst))
-                    .map(|r| r.take(most + 1).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
+                    .map(|r| r.take(most + 1).take_while(|_| !stopped()).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
                     .unwrap_or_default();
                 // When no names match, reading both folders again for file IDs only delays the copy.
-                let ids = std::cell::LazyCell::new(|| (listed.len() <= most).then(|| listed_ids(src).zip(listed_ids(dst))).flatten());
+                let ids = std::cell::LazyCell::new(|| {
+                    if listed.len() > most {
+                        return None;
+                    }
+                    Some((listed_ids(src, stopped)?, listed_ids(dst, stopped)?))
+                });
                 let one_file = |name: &OsString| -> Option<bool> {
                     let ((sv, s), (dv, d)) = ids.as_ref()?;
                     if sv != dv {
@@ -380,13 +394,16 @@ impl Plan {
                     (real(a) && real(b)).then_some(a == b)
                 };
                 for (name, m) in items {
+                    if stopped() {
+                        return Ok(());
+                    }
                     let m = m.map_err(|_| HasLink)?;
                     if is_reparse(&m) {
                         self.link(src.join(&name), dst.join(&name))?;
                         continue;
                     }
                     let known = listed.get(&name).and_then(|d| Some((d.clone(), one_file(&name)?)));
-                    self.visit_known(&src.join(&name), &dst.join(&name), &m, rename, known)?;
+                    self.visit_known(&src.join(&name), &dst.join(&name), &m, rename, known, stopped)?;
                 }
             }
             Some(d) => {
@@ -403,7 +420,7 @@ impl Plan {
                 };
                 if meta.is_dir() {
                     // walked now, so a link inside is found before anything is asked
-                    check_tree(src)?;
+                    check_tree(src, stopped)?;
                 }
                 let size = if rename { RENAME_WEIGHT } else { meta.len() };
                 self.conflicts.push((c, Job { src: src.into(), dst: dst.into(), size, op: if rename { Op::Rename } else { Op::Copy }, replace: false, resume: false }));
@@ -427,14 +444,20 @@ impl Plan {
     }
 
     /// A whole new folder: its folders and files (copies).
-    fn new_tree(&mut self, src: &Path, dst: &Path) -> Result<(), HasLink> {
+    fn new_tree(&mut self, src: &Path, dst: &Path, stopped: &dyn Fn() -> bool) -> Result<(), HasLink> {
         self.taken.insert(key(dst));
         self.dirs.push(dst.into());
         self.new_dirs.push((src.into(), dst.into()));
         let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
         while let Some((from, to)) = stack.pop() {
+            if stopped() {
+                return Ok(());
+            }
             let rd = std::fs::read_dir(exact(&from)).map_err(|_| HasLink)?;
             for e in rd {
+                if stopped() {
+                    return Ok(());
+                }
                 let e = e.map_err(|_| HasLink)?;
                 let m = e.metadata().map_err(|_| HasLink)?;
                 if is_reparse(&m) {
@@ -454,10 +477,18 @@ impl Plan {
         Ok(())
     }
 
-    /// Applies the user's answers to the conflicts.
+    #[cfg(test)]
     fn resolve(&mut self, answers: &[Resolve]) {
+        self.resolve_with(answers, &|| false);
+    }
+
+    /// Applies the user's answers to the conflicts.
+    fn resolve_with(&mut self, answers: &[Resolve], stopped: &dyn Fn() -> bool) {
         let conflicts = std::mem::take(&mut self.conflicts);
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
+            if stopped() {
+                return;
+            }
             let r = c.settled(r);
             let mut r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
             // Two sources of one name into one destination (issue 2190): the first "replace"
@@ -492,7 +523,7 @@ impl Plan {
                         self.jobs.push(Job { dst, ..job });
                     } else {
                         let planned = (self.dirs.len(), self.new_dirs.len(), self.jobs.len(), self.links.len());
-                        if self.new_tree(&c.src, &dst).is_ok() {
+                        if self.new_tree(&c.src, &dst, stopped).is_ok() {
                             self.undo.push((c.src.clone(), dst));
                         } else {
                             // half a folder is not copied: the shell gets it whole
@@ -525,10 +556,16 @@ impl Plan {
 }
 
 /// Errors if there is a link or junction anywhere under `dir`.
-fn check_tree(dir: &Path) -> Result<(), HasLink> {
+fn check_tree(dir: &Path, stopped: &dyn Fn() -> bool) -> Result<(), HasLink> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if stopped() {
+            return Ok(());
+        }
         for e in std::fs::read_dir(exact(&d)).map_err(|_| HasLink)? {
+            if stopped() {
+                return Ok(());
+            }
             let e = e.map_err(|_| HasLink)?;
             let m = e.metadata().map_err(|_| HasLink)?;
             if is_reparse(&m) {
@@ -545,16 +582,20 @@ fn check_tree(dir: &Path) -> Result<(), HasLink> {
 /// Plans `sources` into `dest_dir`: what goes where, and what clashes.
 #[cfg(test)]
 fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names) -> Plan {
-    plan_with(sources, dest_dir, rename, names, false)
+    plan_with(sources, dest_dir, rename, names, false, &|| false).unwrap()
 }
 
 /// [`plan`], and whether junctions inside the folders are kept (`Plan::keep_links`).
-fn plan_with(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names, keep_links: bool) -> Plan {
+/// Cancel during a scan drops the entire plan (#9435). Sending a partly scanned folder to the shell would start it again.
+fn plan_with(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names, keep_links: bool, stopped: &dyn Fn() -> bool) -> Option<Plan> {
     let mut p = Plan { keep_links, ..Default::default() };
     for s in sources {
-        p.top(s, dest_dir, rename, names.get(s).map(|n| n.as_os_str()));
+        if stopped() {
+            return None;
+        }
+        p.top(s, dest_dir, rename, names.get(s).map(|n| n.as_os_str()), stopped);
     }
-    p
+    (!stopped()).then_some(p)
 }
 
 /// Big files first, then the rest taken from each folder in turn.
@@ -995,25 +1036,41 @@ pub struct Outcome {
 /// = a move on one volume). Everything it can't do is in the returned leftovers. The journal is
 /// returned open: the caller closes it once `finish` is done (a crash before that leaves it).
 fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: usize, rename: bool) -> (Outcome, Option<Jr>) {
-    let mut p = plan_with(sources, dest_dir, rename, &tracker.names.lock().unwrap(), kind == Transfer::Move && !rename);
+    let stopped = || tracker.cancel.load(Ordering::Relaxed);
+    let cancelled = |journal| (Outcome { cancelled: true, ..Default::default() }, journal);
+    let Some(mut p) = plan_with(sources, dest_dir, rename, &tracker.names.lock().unwrap(), kind == Transfer::Move && !rename, &stopped) else {
+        return cancelled(None);
+    };
     if !p.conflicts.is_empty() {
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
+        if stopped() {
+            return cancelled(None);
+        }
         let answers = match &tracker.ask {
             Some(ask) => ask(&list),
             None => Some(vec![Resolve::KeepBoth; list.len()]),
         };
         match answers {
-            Some(a) => p.resolve(&a),
-            None => return (Outcome { cancelled: true, ..Default::default() }, None),
+            Some(a) => p.resolve_with(&a, &stopped),
+            None => return cancelled(None),
+        }
+        if stopped() {
+            return cancelled(None);
         }
     }
     let need = p.jobs.iter().filter(|j| j.op == Op::Copy).map(|j| j.size).sum::<u64>().saturating_sub(p.replaced);
-    let ask = |free| tracker.no_room.as_ref().map_or(NoRoom::Anyway, |ask| ask(dest_dir, need, free));
-    if !settle_room(|| short_of_room(need, sources, dest_dir), ask) {
-        return (Outcome { cancelled: true, ..Default::default() }, None);
+    let ask = |free| if stopped() { NoRoom::Cancel } else { tracker.no_room.as_ref().map_or(NoRoom::Anyway, |ask| ask(dest_dir, need, free)) };
+    if stopped() || !settle_room(|| short_of_room(need, sources, dest_dir), ask) {
+        return cancelled(None);
     }
     p.jobs = order(std::mem::take(&mut p.jobs));
+    if stopped() {
+        return cancelled(None);
+    }
     let jr = journal_start(kind, rename, tracker.verify_mode(), sources, dest_dir, &p);
+    if stopped() {
+        return cancelled(jr);
+    }
     p.ends = Some((sources.to_vec(), dest_dir.to_path_buf()));
     let n = p.jobs.len();
     let out = run_jobs(p, tracker, threads, jr.as_ref().map(|j| (j, (0..n).collect::<Vec<_>>())), Vec::new());
@@ -1325,6 +1382,9 @@ fn on_a_drive(p: &Path) -> bool {
 /// `fileops::transfer_tracked`; undo pairs land in `tracker.results`. A verification failure
 /// is an `Err` (the copies stay).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if tracker.cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     // an item arrives under the last part of its path: that has to be its own name, not its short one (issue 4924). Its folder stays
     // as the caller wrote it: it is compared with the destination, and the names asked for are found by the path
     let sources: &[PathBuf] = &own_names(sources);
@@ -1340,6 +1400,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     // A folder into itself or one of its own subfolders is refused here, before the destination is made or a byte is read (issue 3283):
     // the plan below only compared names, and what it let through reached an engine that walks what it has just written.
     crate::fileops::refuse_into_own_folder(sources, dest_dir)?;
+    if tracker.cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     make_again(dest_dir);
     // pasting where the items already are ("x - Copy"), and anything not on a plain file
     // system path: the shell's way
@@ -2865,7 +2928,7 @@ mod tests {
         assert_eq!(asked, want);
         assert_eq!(p.jobs.iter().map(|j| j.dst.clone()).collect::<Vec<_>>(), vec![dst.join("kaynak/yeni.txt")]);
         // (where the volume lists file ids, the hard link was known from them)
-        let ids = |d: &Path| listed_ids(d).and_then(|(_, ids)| ids);
+        let ids = |d: &Path| listed_ids(d, &|| false).and_then(|(_, ids)| ids);
         if let (Some(a), Some(b)) = (ids(&src), ids(&dst.join("kaynak"))) {
             let n = |s: &str| OsString::from(s);
             assert_eq!(a.get(&n("bağlı.txt")), b.get(&n("bağlı.txt")));
@@ -3814,7 +3877,7 @@ mod tests {
         crate::junction::point(&from.join("pkg").join("far"), &away).unwrap();
         assert_eq!(copy(&[from.join("pkg")], &base.join("to2"), &tracker(), 1).whole, [from.join("pkg")]);
         std::fs::create_dir_all(to.join("pkg").join("far")).unwrap();
-        assert_eq!(plan_with(&[from.join("pkg")], &to, false, &Names::new(), true).whole, [from.join("pkg")]);
+        assert_eq!(plan_with(&[from.join("pkg")], &to, false, &Names::new(), true, &|| false).unwrap().whole, [from.join("pkg")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4187,6 +4250,81 @@ mod tests {
         let t = tracker();
         let out = copy(&[base.join("a")], &base.join("a/alt"), &t, 2);
         assert!(out.undo.is_empty() && out.whole == vec![base.join("a")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_inside_a_folder_discards_the_plan_before_any_question() {
+        let base = base("stop-in-folder");
+        let src = base.join("items");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..32 {
+            std::fs::write(src.join(format!("{n}.txt")), b"x").unwrap();
+        }
+        for kind in ["new", "merge", "clash"] {
+            let dst = base.join(kind);
+            std::fs::create_dir(&dst).unwrap();
+            match kind {
+                "merge" => std::fs::create_dir(dst.join("items")).unwrap(),
+                "clash" => std::fs::write(dst.join("items"), b"old").unwrap(),
+                _ => {}
+            }
+            // Stop partway through the listing without depending on the speed of the drive.
+            let checks = Cell::new(0);
+            let stopped = || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 8
+            };
+            assert!(plan_with(std::slice::from_ref(&src), &dst, false, &Names::new(), false, &stopped).is_none(), "{kind}");
+            assert!(checks.get() < 16, "the {kind} scan kept checking entries after Cancel");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_before_the_scan_skips_the_question_and_creates_no_folders() {
+        let base = base("stop-before-scan");
+        let (src, dst) = (base.join("items"), base.join("to"));
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("report.txt"), b"new").unwrap();
+        std::fs::write(dst.join("report.txt"), b"old").unwrap();
+        let mut t = tracker();
+        t.cancel.store(true, Ordering::Relaxed);
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        t.ask = Some(Box::new(move |_| {
+            flag.store(true, Ordering::Relaxed);
+            Some(vec![Resolve::Skip])
+        }));
+        let out = copy(&[src.join("report.txt"), src.join("empty")], &dst, &t, 1);
+        assert!(out.cancelled && out.undo.is_empty() && out.whole.is_empty());
+        assert!(!asked.load(Ordering::Relaxed));
+        assert!(!dst.join("empty").exists());
+        let absent = base.join("absent");
+        assert!(!transfer(Transfer::Copy, &[src], &absent, Arc::new(t)).unwrap());
+        assert!(!absent.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_at_the_question_keeps_a_folder_from_being_created() {
+        let base = base("stop-before-keep");
+        let (src, dst) = (base.join("items"), base.join("to"));
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("items"), b"old").unwrap();
+        let mut t = tracker();
+        let cancel = t.cancel.clone();
+        t.ask = Some(Box::new(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Some(vec![Resolve::KeepBoth])
+        }));
+        let out = copy(&[src.clone()], &dst, &t, 1);
+        assert!(out.cancelled && out.undo.is_empty() && out.whole.is_empty());
+        assert!(!dst.join("items (2)").exists());
+        assert_eq!(std::fs::read(dst.join("items")).unwrap(), b"old");
+        assert!(src.join("empty").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 
