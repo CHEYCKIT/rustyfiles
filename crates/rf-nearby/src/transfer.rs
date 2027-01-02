@@ -406,14 +406,16 @@ async fn receive(
     // blocking thread, so a large offer does not stall the runtime's two workers and the other
     // transfers and discovery on them
     let planning_dest = dest.clone();
-    let (items, targets, stages, resume) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let sender = fp.to_string();
+    let (items, targets, stages, resume, own) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let dest = &planning_dest;
         let targets = targets(dest, &items);
+        let own = OwnStages::take(dest, &targets, &sender);
         // everything is written at its staging path and takes its real name only once the whole transfer checks out
-        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(dest, t)).collect();
+        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(dest, t, &own.tag)).collect();
         // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
         for t in &targets {
-            let top = staging(dest, &top_of(dest, t));
+            let top = staging(dest, &top_of(dest, t), &own.tag);
             anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
         }
         let resume: Vec<u64> = items
@@ -421,7 +423,7 @@ async fn receive(
             .zip(&stages)
             .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
             .collect();
-        Ok((items, targets, stages, resume))
+        Ok((items, targets, stages, resume, own))
     })
     .await??;
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
@@ -551,7 +553,7 @@ async fn receive(
     if failure.is_none() {
         // (what an earlier attempt left under names this offer does not have is no part of it, and half a file at worst: issue #8541)
         let offered: std::collections::HashSet<String> = stages.iter().map(|s| folded(&s.to_string_lossy())).collect();
-        let folders: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t))).collect();
+        let folders: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t), &own.tag)).collect();
         tokio::task::spawn_blocking(move || folders.iter().for_each(|f| drop_leftovers(f, &offered))).await?;
         let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
@@ -566,13 +568,16 @@ async fn receive(
             }
         }
         // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
+        // (one transfer names its items at a time: two that end together could find the same name free, and one replace the other's)
+        static NAMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _naming = NAMING.lock().await;
         let mut seen = std::collections::HashSet::new();
         for target in targets.iter() {
             let top = top_of(&dest, target);
             if !seen.insert(top.clone()) {
                 continue;
             }
-            let stage = staging(&dest, &top);
+            let stage = staging(&dest, &top, &own.tag);
             if std::fs::symlink_metadata(&stage).is_err() {
                 continue;
             }
@@ -796,21 +801,62 @@ fn claim(claimed: &std::sync::Mutex<std::collections::HashSet<usize>>, index: us
     claimed.lock().is_ok_and(|mut set| set.insert(index))
 }
 
-/// Where an item is written while it arrives: a top-level file as `<name>.ferrying`, and everything of a top-level folder under
-/// `<folder>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the parts
-/// at the same place (the real name is still free) and goes on from there.
-fn staging(dest: &Path, target: &Path) -> PathBuf {
+/// The staging paths of the transfers that run now.
+static STAGES: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The staging paths of one transfer, its own until it ends. They carry a mark of the sender: with the name alone, two devices that
+/// sent a folder of one name wrote into the same place, and each deleted what was not in its own offer.
+struct OwnStages {
+    tag: String,
+    tops: Vec<PathBuf>,
+}
+
+impl OwnStages {
+    /// The same sender gets the same mark again, so a broken transfer goes on where it stopped; a second transfer of it that runs
+    /// beside the first gets a number.
+    fn take(dest: &Path, targets: &[PathBuf], sender: &str) -> Self {
+        let mark = &blake3::hash(sender.as_bytes()).to_hex()[..8];
+        let names: std::collections::BTreeSet<PathBuf> = targets.iter().map(|t| top_of(dest, t)).collect();
+        let mut used = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 1;
+        loop {
+            let tag = if n == 1 { format!(".{mark}") } else { format!(".{mark}-{n}") };
+            // (folded: on NTFS and APFS two spellings of a name are one place)
+            let tops: Vec<PathBuf> = names.iter().map(|t| PathBuf::from(folded(&staging(dest, t, &tag).to_string_lossy()))).collect();
+            if tops.iter().all(|t| !used.contains(t)) {
+                used.extend(tops.iter().cloned());
+                return Self { tag, tops };
+            }
+            n += 1;
+        }
+    }
+}
+
+impl Drop for OwnStages {
+    fn drop(&mut self) {
+        let mut used = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for top in &self.tops {
+            used.remove(top);
+        }
+    }
+}
+
+/// Where an item is written while it arrives: a top-level file as `<name><tag>.ferrying`, and everything of a top-level folder under
+/// `<folder><tag>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the
+/// parts at the same place (the real name is still free) and goes on from there.
+fn staging(dest: &Path, target: &Path, tag: &str) -> PathBuf {
     let rel = target.strip_prefix(dest).unwrap_or(target);
     let mut parts = rel.components();
     let Some(top) = parts.next() else { return part(target) };
     let mut name = top.as_os_str().to_owned();
-    if name.len() + PART.len() > MAX_NAME {
+    if name.len() + tag.len() + PART.len() > MAX_NAME {
         // (made shorter there, with a sum of the whole name so that two long ones that begin alike stay two)
         let whole = name.to_string_lossy().into_owned();
         let sum = blake3::hash(whole.as_bytes()).to_hex();
-        name = cut_name(&whole, MAX_NAME - PART.len() - 9).into();
+        name = cut_name(&whole, MAX_NAME - tag.len() - PART.len() - 9).into();
         name.push(format!("~{}", &sum[..8]));
     }
+    name.push(tag);
     name.push(PART);
     let mut p = dest.join(name);
     p.extend(parts);
@@ -1216,12 +1262,29 @@ mod tests {
     }
 
     #[test]
+    fn two_senders_of_one_name_never_share_their_unfinished_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let to = vec![d.join("Photos").join("a.jpg"), d.join("Photos").join("b.jpg")];
+        let first = OwnStages::take(d, &to, "phone");
+        let other = OwnStages::take(d, &to, "laptop");
+        let again = OwnStages::take(d, &to, "phone");
+        let at = |own: &OwnStages| staging(d, &to[0], &own.tag);
+        let places: std::collections::HashSet<PathBuf> = [&first, &other, &again].map(at).into();
+        assert_eq!(places.len(), 3);
+        // the first one broke: the next try of the same device finds its parts
+        let place = at(&first);
+        drop(first);
+        assert_eq!(at(&OwnStages::take(d, &to, "phone")), place);
+    }
+
+    #[test]
     fn a_very_long_name_has_room_for_what_is_put_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let names = ["a".repeat(255), "a".repeat(254) + "b", "文".repeat(83) + ".txt"];
         let mut stages = std::collections::HashSet::new();
         for name in &names {
-            let stage = staging(dir.path(), &dir.path().join(name));
+            let stage = staging(dir.path(), &dir.path().join(name), ".12345678");
             assert!(stage.to_string_lossy().ends_with(PART));
             std::fs::write(&stage, b"x").unwrap();
             assert!(stages.insert(stage), "{name}");
