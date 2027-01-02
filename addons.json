@@ -1277,7 +1277,7 @@
     {
       "id": "cueway",
       "name": "Cueway",
-      "version": "1.7.9",
+      "version": "1.8.0",
       "license": "MIT",
       "by": "community",
       "author": "mr-glemsi",
@@ -1285,20 +1285,20 @@
       "source": "https://github.com/mr-glemsi/Cueway",
       "files": {
         "x64": {
-          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.7.9/cueway-1.7.9-x64.zip",
-          "sha256": "46c8fcbc923b48e97ac0f6358a2d199e0de834368069b847b1d5c82741429bcc",
-          "size": 4521330
+          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.8.0/cueway-1.8.0-x64.zip",
+          "sha256": "5c8c5f16479fd9821a100b399d8e7deff7f6cbda047f4637c5c8a9782cd24db2",
+          "size": 4551375
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/packaging/rustyfiles/cueway-256.png",
+      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/packaging/rustyfiles/cueway-256.png",
       "summary": "Route media keys to your preferred player and control audio per app or browser tab.",
       "description": "Cueway lets you set an explicit priority order for Windows media players and individual browser tabs so Play/Pause, Next, and Previous always control the player you expect. It includes per-application and per-tab volume sliders, session locking, smart audio ducking (for competing players or active microphone calls), auto-pause and resume, quick system tray controls, audio output device switching per app, headphone disconnect guard, fullscreen game guard, sleep timer, and customizable global hotkeys. Built with .NET 10 Native AOT for low resource usage.\n\nAppearance: Follows rustyfiles' look.json live (light, dark, and black themes, palette colors, accent, interface font, text size, language across 13 supported locales, and Mica, Mica Alt, Acrylic, Solid, and HyperGlass materials via rf-glass). For HyperGlass, the glass layer reads the live screen behind the window solely for local rendering and never stores or transmits screen data. You can switch to any built-in Cueway preset or Theme Studio palette in Themes (and pick Auto, Solid, Mica, Mica Alt, Acrylic, or HyperGlass window materials) or click the RustyFiles tile to return to live sync.\n\nNetwork: The RustyFiles edition never checks for updates or downloads files on its own—updates are managed exclusively by rustyfiles. It binds a loopback-only WebSocket server on 127.0.0.1:47621 (accepting only browser extension origins) for the optional Cueway Companion browser extension. External browser links are opened only when you click an extension store button in Settings.\n\nBrowser session scanning: To detect open tabs without Cueway Companion, Cueway can read local Chromium (Sessions) and Firefox/Gecko (recovery.jsonlz4) session files, which contain the URLs and titles of open tabs. Only tabs from supported sites (or tabs actively playing audio in Firefox-based browsers) are retained in memory, and no browsing data leaves your computer. Enabled by default and can be turned off anytime in Settings > Scan browser sessions; turning it off stops all session file reads and clears session-scan caches while Cueway Companion continues to work independently.",
       "usage": "Install Cueway, then click Open. Start playback in your media apps and reorder their priority in the main window or by dragging cards in the system tray flyout. Left-click the tray icon for quick controls, double-click to open the full panel, or right-click for lock, sleep timer, and settings. For individual browser tab control, optionally install Cueway Companion from Settings > Browser Extension. Windows startup is off by default and can be enabled in Settings > System & Startup. Settings are stored in %APPDATA%\\Cueway\\cueway_state.json and preserved across updates.",
       "screenshots": [
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-apps.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-themes.png"
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview-apps.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview-themes.png"
       ],
       "locales": {
         "tr": {
