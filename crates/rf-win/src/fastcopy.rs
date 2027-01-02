@@ -152,6 +152,8 @@ struct Plan {
     apart: Vec<DirFallback>,
     /// Destination paths this plan writes (lowercase), so "keep both" picks a free name.
     taken: HashSet<String>,
+    /// A file and a folder named "a.b" take their numbers on different sides of the dot.
+    next_number: HashMap<(PathBuf, bool), usize>,
     /// Bytes of the files that are replaced.
     replaced: u64,
     /// What was asked for (the sources and the destination), to find out after an error whether one of them went away.
@@ -322,13 +324,19 @@ impl Plan {
             self.whole.push(src.to_path_buf());
             return;
         }
-        let mut sub = Plan { taken: std::mem::take(&mut self.taken), keep_links: self.keep_links, ..Default::default() };
-        sub.junctions = self.junctions.take();
+        let mut sub = Plan {
+            taken: std::mem::take(&mut self.taken),
+            next_number: std::mem::take(&mut self.next_number),
+            keep_links: self.keep_links,
+            junctions: self.junctions.take(),
+            ..Default::default()
+        };
         let result = sub.visit(src, &dst, &meta, rename);
         self.junctions = sub.junctions.take();
         match result {
             Ok(()) => {
                 self.taken = std::mem::take(&mut sub.taken);
+                self.next_number = sub.next_number;
                 self.dirs.extend(sub.dirs);
                 self.jobs.extend(sub.jobs);
                 self.conflicts.extend(sub.conflicts);
@@ -551,18 +559,25 @@ impl Plan {
         }
     }
 
-    /// "name (2).ext", "name (3).ext", … : the first that neither exists nor is planned.
-    fn free_name(&self, dst: &Path, is_dir: bool) -> PathBuf {
+    /// "name (2).ext", "name (3).ext", … : keep counting within this transfer, as on Linux (#9171).
+    fn free_name(&mut self, dst: &Path, is_dir: bool) -> PathBuf {
         let dir = dst.parent().unwrap_or(Path::new(""));
         let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (stem, ext) = match name.rfind('.') {
             Some(i) if i > 0 && !is_dir => (name[..i].to_string(), name[i..].to_string()),
             _ => (name.clone(), String::new()),
         };
-        (2..)
-            .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-            .find(|p| !self.taken.contains(&key(p)) && std::fs::symlink_metadata(exact(p)).is_err())
-            .expect("a free name")
+        let group = (dst.to_path_buf(), is_dir);
+        let start = self.next_number.get(&group).copied().unwrap_or(2);
+        let (n, path) = (start..)
+            .map(|n| (n, dir.join(format!("{stem} ({n}){ext}"))))
+            .find(|(_, p)| !self.taken.contains(&key(p)) && std::fs::symlink_metadata(exact(p)).is_err())
+            .expect("a free name");
+        // Most names clash only once. Keep a number only when we had to look past (2).
+        if n > 2 {
+            self.next_number.insert(group, n + 1);
+        }
+        path
     }
 }
 
@@ -3727,6 +3742,38 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"eski a");
         assert_eq!(std::fs::read(dst.join("a (2).txt")).unwrap(), b"kaynaktaki a (2)");
         assert_eq!(std::fs::read(dst.join("a (3).txt")).unwrap(), b"yeni a");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_both_continues_counting_and_skips_names_taken_meanwhile() {
+        let base = base("keep-count");
+        let name = base.join("report.txt");
+        let mut p = Plan::default();
+        std::fs::write(base.join("report (2).txt"), b"old").unwrap();
+        let first = p.free_name(&name, false);
+        assert_eq!(first, base.join("report (3).txt"));
+        p.taken.insert(key(&first));
+        std::fs::remove_file(base.join("report (2).txt")).unwrap();
+        std::fs::write(base.join("report (4).txt"), b"new").unwrap();
+        p.taken.insert(key(&base.join("REPORT (5).txt")));
+        assert_eq!(p.free_name(&name, false), base.join("report (6).txt"));
+        assert_eq!(p.free_name(&name, true), base.join("report.txt (2)"));
+        assert_eq!(Plan::default().free_name(&name, false), base.join("report (2).txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_left_to_the_shell_gives_its_number_back() {
+        let base = base("keep-number");
+        let (src, linked, dst) = (base.join("src/a"), base.join("linked/a"), base.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        crate::junction::point(&linked.join("link"), &src).unwrap();
+        let p = plan(&[src.clone(), src.clone(), linked.clone(), src], &dst, false, &Names::new());
+        assert_eq!(p.whole, [linked]);
+        assert_eq!(p.dirs, [dst.join("a"), dst.join("a (2)"), dst.join("a (3)")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
