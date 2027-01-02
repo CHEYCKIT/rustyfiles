@@ -386,6 +386,12 @@ fn links(line: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Takes out a link that runs into the "…" of a shortened line: the rest of its address is not there, and a click would open
+/// another page (issue 9438).
+fn whole_links(line: &str, found: &mut Vec<Range<usize>>) {
+    found.retain(|r| r.end < line.len());
+}
+
 /// What a click on a link opens: `www.` gets its https.
 fn link_target(text: &str) -> String {
     if text.len() >= 4 && text[..4].eq_ignore_ascii_case("www.") { format!("https://{text}") } else { text.to_string() }
@@ -551,7 +557,8 @@ impl Render for TextView {
             .child(
                 list(self.list.clone(), move |i, window, _cx| {
                     let mut line = file.line(i).unwrap_or_default();
-                    if line.len() > LINE_MAX_CHARS {
+                    let shortened = line.len() > LINE_MAX_CHARS;
+                    if shortened {
                         let mut cut = LINE_MAX_CHARS;
                         while !line.is_char_boundary(cut) {
                             cut -= 1;
@@ -561,7 +568,10 @@ impl Render for TextView {
                     }
                     let raw: Vec<(Range<usize>, u32)> = spans.read().as_ref().and_then(|s| s.get(i)).cloned().unwrap_or_default();
                     let (line, raw) = expand_tabs(&line, &raw);
-                    let found = links(&line);
+                    let mut found = links(&line);
+                    if shortened {
+                        whole_links(&line, &mut found);
+                    }
                     // (a colour of the highlighter under a link gives way to the link's: the highlights must not overlap)
                     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = raw
                         .into_iter()
@@ -734,6 +744,11 @@ mod tests {
 
     #[test]
     fn web_links_are_found_without_the_punctuation_around_them() {
+        // (a link cut off by the "…" of a shortened line is none, issue 9438; one before it stays)
+        let shortened = "see https://a.b/c and https://x.y/lo…";
+        let mut found = links(shortened);
+        super::whole_links(shortened, &mut found);
+        assert_eq!(found.into_iter().map(|r| &shortened[r]).collect::<Vec<_>>(), ["https://a.b/c"]);
         let pick = |l: &str| links(l).into_iter().map(|r| l[r].to_string()).collect::<Vec<_>>();
         assert_eq!(pick("see https://example.com/a?b=1."), ["https://example.com/a?b=1"]);
         assert_eq!(pick("see http://[::1]."), ["http://[::1]"]);
