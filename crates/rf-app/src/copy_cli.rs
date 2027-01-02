@@ -342,7 +342,10 @@ mod tests {
         use std::fs;
         use rf_win::{fastcopy::Junctions, junction};
 
-        let root = std::env::temp_dir().join(format!("rf-copy-junctions-{}", std::process::id()));
+        // (the long form of the folder: the temporary folder can be given by its short name, RUNNER~1, and the line names the long one)
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let temp = PathBuf::from(temp.to_string_lossy().trim_start_matches(r"\\?\"));
+        let root = temp.join(format!("rf-copy-junctions-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let (src, shared, to) = (root.join("src"), root.join("shared"), root.join("out"));
         fs::create_dir_all(src.join("inner")).unwrap();
