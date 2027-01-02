@@ -227,9 +227,9 @@ fn start(w: Started, cx: &mut App) {
     f.started = Some(w);
     match Nearby::start(config, Arc::new(Listener(tx))) {
         Ok(n) => {
-            f.nearby = Some(n);
+            f.nearby = Some(n.clone());
             f.problem = None;
-            watch_link(cx);
+            watch_link(&n, cx);
         }
         Err(e) => {
             log::warn!("ferry: cannot start: {e}");
@@ -1204,12 +1204,19 @@ fn measure(peer_id: String, cx: &mut App) {
 
 /// Tells the crate this PC's network link and keeps telling it while Ferry runs (a Wi-Fi rate drifts; the crate announces a real
 /// change only). Read every 30 seconds, off the UI thread: one routing-table look and one interface row.
-fn watch_link(cx: &mut App) {
+///
+/// It belongs to the service it was started for: after a restart (a new name or inbox) the earlier loop would find the new service and
+/// go on beside that one's own (issue 9437).
+fn watch_link(of: &Arc<Nearby>, cx: &mut App) {
+    let of = Arc::downgrade(of);
     cx.spawn(async move |cx| {
         loop {
             let link = cx.background_executor().spawn(async { rf_win::network::lan_link() }).await;
             let running = cx.update(|cx| {
                 let Some(n) = cx.has_global::<Ferry>().then(|| cx.global::<Ferry>().nearby.clone()).flatten() else { return false };
+                if !std::ptr::eq(Arc::as_ptr(&n), of.as_ptr()) {
+                    return false;
+                }
                 let (kind, mbps) = match link {
                     Some((rf_win::network::LinkType::Wifi, m)) => (LinkKind::Wifi, m),
                     Some((rf_win::network::LinkType::Ethernet, m)) => (LinkKind::Ethernet, m),

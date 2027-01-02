@@ -172,7 +172,7 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
             hashes[i] = h;
         }
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     proto::write_frame(&mut ctl_send, &Done { hashes }).await?;
     // (the other side checks every file before it answers: give it time for a big transfer)
     let outcome: Outcome = tokio::time::timeout(Duration::from_secs(600), proto::read_frame(&mut ctl_recv)).await.map_err(|_| anyhow!("the device did not confirm"))??;
@@ -253,8 +253,18 @@ fn read_full(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<u
     Ok(n)
 }
 
-/// Reports `done / total` to the listener at most ten times a second while the transfer runs; stops once the flag it returns is set.
-fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Arc<AtomicBool> {
+/// Ends the progress reports when it is dropped: also when the transfer fails or is cancelled half way, where a flag set at its end was
+/// never reached and the task went on for as long as the program ran (issue 9433).
+struct Ticker(Arc<AtomicBool>);
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Reports `done / total` to the listener at most ten times a second, until the [`Ticker`] it returns is dropped.
+fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Ticker {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     tokio::spawn(async move {
@@ -268,7 +278,7 @@ fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    stop
+    Ticker(stop)
 }
 
 fn result_of(inner: &Inner, tid: u64, r: anyhow::Result<Vec<String>>) -> TransferResult {
@@ -514,7 +524,7 @@ async fn receive(
         let (index, received) = t.await??;
         anyhow::ensure!(got_hashes.insert(index, received).is_none(), "duplicate file index {index}");
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
     anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
