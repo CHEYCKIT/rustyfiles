@@ -2375,6 +2375,7 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
             s.spawn(|| {
                 // A folder can be on a different volume from its drive letter. Check each folder once per worker.
                 let mut exfat = HashMap::new();
+                let mut buffers = CompareBuffers::default();
                 loop {
                     if tracker.stopped() {
                         return;
@@ -2393,9 +2394,9 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
                             if same_len(a, b) {
                                 (tracker.on_progress)(1000, (i * 1000 / pairs.len()) as u32, Some(VERIFYING.to_string()));
                             }
-                            same_len(a, b) && same_bytes(a, b, tracker).unwrap_or(false)
+                            same_len(a, b) && same_bytes(a, b, tracker, &mut buffers).unwrap_or(false)
                         }
-                        _ => same_len(a, b) && same_bytes(a, b, tracker).unwrap_or(false),
+                        _ => same_len(a, b) && same_bytes(a, b, tracker, &mut buffers).unwrap_or(false),
                     };
                     if tracker.cancel.load(Ordering::Relaxed) {
                         return;
@@ -2475,34 +2476,38 @@ fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &m
     }
 }
 
-/// Same bytes; the copy is read past the cache (what the disk holds, not what was just
-/// written to memory).
-fn same_bytes(a: &Path, b: &Path, tracker: &Tracker) -> std::io::Result<bool> {
+/// A worker reuses these buffers across files. A quick check that only needs dates and sizes never allocates them.
+#[derive(Default)]
+struct CompareBuffers(Vec<u8>);
+
+impl CompareBuffers {
+    fn pair(&mut self) -> std::io::Result<(&mut [u8], &mut [u8])> {
+        const CHUNK: usize = 1 << 20;
+        const ALIGN: usize = 4096;
+        // Unbuffered reads need a sector-aligned address. Leave room to start at the next boundary.
+        if self.0.is_empty() {
+            let size = 2 * CHUNK + ALIGN - 1;
+            self.0.try_reserve_exact(size).map_err(std::io::Error::other)?;
+            self.0.resize(size, 0);
+        }
+        let offset = self.0.as_ptr().align_offset(ALIGN);
+        Ok(self.0[offset..offset + 2 * CHUNK].split_at_mut(CHUNK))
+    }
+}
+
+/// Read the copy past the cache when the file system supports it.
+fn same_bytes(a: &Path, b: &Path, tracker: &Tracker, buffers: &mut CompareBuffers) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
-    const CHUNK: usize = 1 << 20;
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    struct Aligned(*mut u8, std::alloc::Layout);
-    impl Drop for Aligned {
-        fn drop(&mut self) {
-            unsafe { std::alloc::dealloc(self.0, self.1) }
-        }
-    }
     let mut fa = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(exact(a))?;
     // (a cloud's own file system may not take the unbuffered open; read through the cache then)
     let mut fb = match std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(exact(b)) {
         Ok(f) => f,
         Err(_) => std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(exact(b))?,
     };
-    // unbuffered reads need a sector-aligned buffer
-    let layout = std::alloc::Layout::from_size_align(CHUNK, 4096).expect("layout");
-    let buf = Aligned(unsafe { std::alloc::alloc(layout) }, layout);
-    if buf.0.is_null() {
-        return Ok(false);
-    }
-    let bb = unsafe { std::slice::from_raw_parts_mut(buf.0, CHUNK) };
-    let mut ba = vec![0u8; CHUNK];
-    same_readers(&mut fa, &mut fb, &mut ba, bb, tracker)
+    let (ba, bb) = buffers.pair()?;
+    same_readers(&mut fa, &mut fb, ba, bb, tracker)
 }
 
 /// `inner` is `outer` or inside it, comparing like Windows does (case-insensitive, either
@@ -4440,6 +4445,28 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("kaynak/sub/f.txt")).unwrap(), b"data");
         assert!(!src.exists(), "resumed cross-volume move must remove empty source folders");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_worker_reuses_aligned_buffers_for_files_of_different_sizes() {
+        let mut buffers = CompareBuffers::default();
+        assert!(buffers.0.is_empty());
+        let (a, b) = buffers.pair().unwrap();
+        assert_eq!(b.as_ptr().align_offset(4096), 0);
+        let addresses = (a.as_ptr(), b.as_ptr());
+        let t = tracker();
+        let mut data = vec![42; b.len() + 19];
+        assert!(same_readers(&mut &data[..], &mut &data[..], a, b, &t).unwrap());
+
+        let (a, b) = buffers.pair().unwrap();
+        assert_eq!(addresses, (a.as_ptr(), b.as_ptr()));
+        let mut other = data.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(!same_readers(&mut &data[..], &mut &other[..], a, b, &t).unwrap());
+        data.truncate(3);
+        assert!(!same_readers(&mut &data[..], &mut &other[..4], a, b, &t).unwrap());
+        assert!(same_readers(&mut &data[..], &mut &other[..3], a, b, &t).unwrap());
+        assert!(same_readers(&mut &data[..0], &mut &other[..0], a, b, &t).unwrap());
     }
 
     #[test]
