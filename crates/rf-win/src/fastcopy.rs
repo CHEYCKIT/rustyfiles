@@ -211,6 +211,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
 }
 
+#[cfg(test)]
+thread_local! { static ID_LISTINGS: Cell<usize> = const { Cell::new(0) }; }
+
 /// A folder's volume serial and, where the file system lists them, its items' file ids by name.
 fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     use std::os::windows::ffi::OsStringExt;
@@ -220,6 +223,8 @@ fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_EXTD_DIR_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
+    #[cfg(test)]
+    ID_LISTINGS.set(ID_LISTINGS.get() + 1);
     const FILE_LIST_DIRECTORY: u32 = 1;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let f = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(exact(dir)).ok()?;
@@ -362,7 +367,8 @@ impl Plan {
                 let listed: HashMap<OsString, std::fs::Metadata> = std::fs::read_dir(exact(dst))
                     .map(|r| r.take(most + 1).flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect())
                     .unwrap_or_default();
-                let ids = (listed.len() <= most).then(|| listed_ids(src).zip(listed_ids(dst))).flatten();
+                // When no names match, reading both folders again for file IDs only delays the copy.
+                let ids = std::cell::LazyCell::new(|| (listed.len() <= most).then(|| listed_ids(src).zip(listed_ids(dst))).flatten());
                 let one_file = |name: &OsString| -> Option<bool> {
                     let ((sv, s), (dv, d)) = ids.as_ref()?;
                     if sv != dv {
@@ -2796,6 +2802,39 @@ mod tests {
         assert!(!same_file(&a, &b));
         assert!(!same_file(&a, &dir.join("missing")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_merge_lists_file_ids_once_per_folder_only_when_names_match() {
+        let base = base("merge-id-reads");
+        let (src, dst) = (base.join("source"), base.join("out"));
+        let into = dst.join("source");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        for name in ["one", "two"] {
+            std::fs::write(src.join(name), name).unwrap();
+        }
+        let merge = || {
+            ID_LISTINGS.set(0);
+            plan(std::slice::from_ref(&src), &dst, false, &Names::new())
+        };
+        let check_new_files = || {
+            let p = merge();
+            assert_eq!(ID_LISTINGS.get(), 0);
+            assert_eq!(p.jobs.len(), 2);
+            assert!(p.conflicts.is_empty());
+        };
+        check_new_files();
+        std::fs::write(into.join("other"), "other").unwrap();
+        check_new_files();
+        std::fs::hard_link(src.join("one"), into.join("one")).unwrap();
+        std::fs::write(into.join("two"), "old").unwrap();
+        let p = merge();
+        assert_eq!(ID_LISTINGS.get(), 2);
+        assert!(p.jobs.is_empty());
+        assert_eq!(p.conflicts.len(), 1);
+        assert_eq!(p.conflicts[0].0.dst, into.join("two"), "leave the hard link alone");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A merge planned from the listings: a hard link of the source is left alone, other files of its name are
