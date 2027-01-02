@@ -607,6 +607,8 @@ impl MiddleIsland {
             let all: Vec<PinnedApp> = left_own.iter().chain(pins.iter()).cloned().collect();
             split_own_left(model::merge(&all, groups, foreground), own_n)
         };
+        let of_pins = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a) } else { None });
+        super::jump_source::learn_ids(left_own.iter().chain(pins.iter()), of_pins.chain(left.iter()), cx);
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, self.mon.is_home());
